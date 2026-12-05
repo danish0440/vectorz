@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 vectorz-geom = { workspace = true }
 vectorz-pathops = { workspace = true }
+craft-pbr = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

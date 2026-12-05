@@ -7,10 +7,75 @@ use std::collections::BTreeSet;
 
 use vectorz_geom::corners::{Corner, cut_corners, fitted_radii, path_corners};
 use vectorz_geom::shapes::{self, CornerKind};
-use vectorz_geom::{Affine, PathData, Rect};
+use vectorz_geom::{Affine, PathData, Point, Rect};
 
 use crate::node::{LiveShape, Node, NodeKind};
 use crate::selection::AnchorRef;
+
+/// Stored corner radii as document lengths for cutting and display (fractions when `relative`).
+pub fn resolve_stored_radii(base: &PathData, stored: &[f64], relative: bool) -> Vec<f64> {
+    if !relative {
+        return stored.to_vec();
+    }
+    let corners = path_corners(base);
+    let mut out = stored.to_vec();
+    out.resize(base.anchor_count(), 0.0);
+    for c in corners {
+        if let Some(r) = out.get_mut(c.index) {
+            *r = (*r).clamp(0.0, 1.0) * c.max_radius();
+        }
+    }
+    out
+}
+
+fn dormant_radius_scale(base: &PathData) -> f64 {
+    base.length().max(1e-12)
+}
+
+/// Turn stored absolute radii into fractions of each corner's maximum, or the other way.
+/// Anchors without a cuttable corner use the outline's length (at least 1e-12 document units).
+/// Their fractions are not capped at 1.
+/// When an anchor edit straightens or bends a corner, [`edit_corner_anchors`] converts its
+/// radius between these reference lengths, preserving its document length at that edit.
+pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
+    if live.radii_relative() == relative {
+        return;
+    }
+    let base = match live {
+        LiveShape::Rectangle { w, h, .. } => shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)),
+        LiveShape::Polygon { .. } | LiveShape::Star { .. } => live.polygon_outline(),
+        LiveShape::Path { base, .. } => base.clone(),
+        LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
+    };
+    let corners = path_corners(&base);
+    let dormant_scale = dormant_radius_scale(&base);
+    let radii: &mut [f64] = match live {
+        LiveShape::Rectangle { radii, .. } => radii,
+        LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } => radii,
+        LiveShape::Path { radii, .. } => radii,
+        LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
+    };
+    for (index, r) in radii.iter_mut().enumerate() {
+        let corner = corners.binary_search_by_key(&index, |c| c.index).ok().map(|i| &corners[i]);
+        let max = corner.map_or(dormant_scale, Corner::max_radius);
+        if relative {
+            if max > 0.0 {
+                *r = if corner.is_some() { (*r / max).clamp(0.0, 1.0) } else { (*r / max).max(0.0) };
+            }
+        } else {
+            *r = if corner.is_some() { (*r).clamp(0.0, 1.0) } else { (*r).max(0.0) } * max;
+        }
+    }
+    match live {
+        LiveShape::Rectangle { radii_relative: rel, .. }
+        | LiveShape::Polygon { radii_relative: rel, .. }
+        | LiveShape::Star { radii_relative: rel, .. }
+        | LiveShape::Path { radii_relative: rel, .. } => {
+            *rel = relative;
+        }
+        LiveShape::Ellipse { .. } | LiveShape::Line { .. } => {}
+    }
+}
 
 /// The Live Corners of a path.
 #[derive(Clone, Debug)]
@@ -26,6 +91,8 @@ pub struct LiveCorners<'a> {
     /// The radius each of `corners` is drawn with ([`fitted_radii`]).
     drawn: Vec<f64>,
     kinds: Vec<CornerKind>,
+    /// Stored radii are fractions of each corner's maximum, not document lengths.
+    relative: bool,
     /// For each anchor of the path as drawn (per subpath), the anchor of `base` it comes from.
     sources: Vec<Vec<usize>>,
 }
@@ -34,16 +101,21 @@ impl<'a> LiveCorners<'a> {
     /// The Live Corners of `path` and its live shape; `None` for shapes without corners (ellipses,
     /// lines).
     pub fn new(path: &'a PathData, live: Option<&'a LiveShape>) -> Option<Self> {
-        let (base, xf, radii, kinds) = match live {
-            None => (Cow::Borrowed(path), Affine::IDENTITY, vec![], vec![]),
+        let (base, xf, stored, kinds, relative) = match live {
+            None => (Cow::Borrowed(path), Affine::IDENTITY, vec![], vec![], false),
             Some(l @ LiveShape::Rectangle { .. }) => {
-                let LiveShape::Rectangle { w, h, radii, kinds, xf } = l.folded() else { return None };
-                (Cow::Owned(shapes::rectangle(Rect::new(0.0, 0.0, w, h))), xf, radii.to_vec(), kinds.to_vec())
+                let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = l.folded() else { return None };
+                (Cow::Owned(shapes::rectangle(Rect::new(0.0, 0.0, w, h))), xf, radii.to_vec(), kinds.to_vec(), radii_relative)
             }
-            Some(l @ LiveShape::Polygon { radii, kinds, .. }) => (Cow::Owned(l.polygon_outline()), Affine::IDENTITY, radii.clone(), kinds.clone()),
-            Some(LiveShape::Path { base, radii, kinds }) => (Cow::Borrowed(base), Affine::IDENTITY, radii.clone(), kinds.clone()),
+            Some(l @ (LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. })) => {
+                (Cow::Owned(l.polygon_outline()), Affine::IDENTITY, radii.clone(), kinds.clone(), *radii_relative)
+            }
+            Some(LiveShape::Path { base, radii, kinds, radii_relative }) => {
+                (Cow::Borrowed(base), Affine::IDENTITY, radii.clone(), kinds.clone(), *radii_relative)
+            }
             Some(LiveShape::Ellipse { .. } | LiveShape::Line { .. }) => return None,
         };
+        let radii = resolve_stored_radii(&base, &stored, relative);
         let sources = if radii.iter().any(|r| *r > 0.0) {
             cut_corners(&base, &radii, &kinds).1
         } else {
@@ -58,7 +130,7 @@ impl<'a> LiveCorners<'a> {
         };
         let corners = path_corners(&base);
         let drawn = fitted_radii(&corners, &radii);
-        Some(Self { corners, base, xf, radii, drawn, kinds, sources })
+        Some(Self { corners, base, xf, radii: stored, drawn, kinds, relative, sources })
     }
 
     /// The Live Corners of a path object.
@@ -72,7 +144,14 @@ impl<'a> LiveCorners<'a> {
         self.corners.binary_search_by_key(&index, |c| c.index).ok().and_then(|i| self.corners.get(i))
     }
 
-    /// The radius corner `index` is set to, in document units (drawn no larger than fits).
+    /// Whether corner radii are stored as fractions of each corner's maximum.
+    pub fn radii_relative(&self) -> bool {
+        self.relative
+    }
+
+    /// The radius corner `index` is stored at: document lengths, or a fraction in 0..1 when
+    /// [`LiveCorners::radii_relative`]. Dormant anchors use the reference length documented in
+    /// [`convert_radii_relative`], and their fractions can exceed 1.
     pub fn radius(&self, index: usize) -> f64 {
         self.radii.get(index).copied().unwrap_or(0.0)
     }
@@ -119,8 +198,9 @@ impl<'a> LiveCorners<'a> {
         &self.sources
     }
 
-    /// The radius (document units) and kind `corners` share (each `None` when they differ, or
-    /// for no corners).
+    /// The radius and kind `corners` share (each `None` when they differ, or for no corners).
+    /// Radius is what was set ([`LiveCorners::radius`]: document lengths, or a fraction in 0..1
+    /// when [`LiveCorners::radii_relative`]), not the fitted draw size ([`LiveCorners::drawn_radius`]).
     pub fn style(&self, corners: &BTreeSet<usize>) -> (Option<f64>, Option<CornerKind>) {
         fn shared<T: Copy>(mut it: impl Iterator<Item = T>, same: impl Fn(T, T) -> bool) -> Option<T> {
             let first = it.next()?;
@@ -134,32 +214,34 @@ impl<'a> LiveCorners<'a> {
 /// Set `radius` (document units; negative: 0) and/or `kind` on the `corners` (anchor indices of
 /// the uncut outline, see [`LiveCorners`]) of a path and its live shape, then cut the path again.
 /// A path that isn't a live shape keeps its uncut outline as a [`LiveShape::Path`], which is a
-/// plain path again once no corner is cut. Ellipses and lines have no corners: they stay as they
-/// are.
+/// plain path again once no radius or nondefault corner kind is stored. A straight anchor keeps
+/// its stored radius. Ellipses and lines have no corners: they stay as they are.
 pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corners: &BTreeSet<usize>, radius: Option<f64>, kind: Option<CornerKind>) {
-    fn edit(radii: &mut [f64], kinds: &mut [CornerKind], corners: &BTreeSet<usize>, radius: Option<f64>, kind: Option<CornerKind>) {
+    fn edit(
+        base: &PathData,
+        relative: bool,
+        radii: &mut [f64],
+        kinds: &mut [CornerKind],
+        corners: &BTreeSet<usize>,
+        radius: Option<f64>,
+        kind: Option<CornerKind>,
+    ) {
+        let corners_on_base = path_corners(base);
         for k in corners {
             if let (Some(r), Some(slot)) = (radius, radii.get_mut(*k)) {
-                *slot = r.max(0.0);
+                *slot = if relative {
+                    let max = corners_on_base.iter().find(|c| c.index == *k).map(|c| c.max_radius()).unwrap_or(0.0);
+                    if max > 1e-12 { (r / max).clamp(0.0, 1.0) } else { 0.0 }
+                } else {
+                    r.max(0.0)
+                };
             }
             if let (Some(kind), Some(slot)) = (kind, kinds.get_mut(*k)) {
                 *slot = kind;
             }
         }
     }
-    /// One radius and kind per corner of an outline of `n` anchors while editing; none saved
-    /// when all are sharp or round.
-    fn edit_vec(
-        n: usize,
-        radii: &mut Vec<f64>,
-        kinds: &mut Vec<CornerKind>,
-        corners: &BTreeSet<usize>,
-        radius: Option<f64>,
-        kind: Option<CornerKind>,
-    ) {
-        radii.resize(n, 0.0);
-        kinds.resize(n, CornerKind::Round);
-        edit(radii, kinds, corners, radius, kind);
+    fn trim_vec_radii(radii: &mut Vec<f64>, kinds: &mut Vec<CornerKind>) {
         if radii.iter().all(|r| *r <= 0.0) {
             radii.clear();
         }
@@ -167,24 +249,124 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
             kinds.clear();
         }
     }
-    let l = live.get_or_insert_with(|| Box::new(LiveShape::Path { base: path.clone(), radii: vec![], kinds: vec![] }));
+    let l = live.get_or_insert_with(|| Box::new(LiveShape::Path { base: path.clone(), radii: vec![], kinds: vec![], radii_relative: false }));
     // Radii are document lengths and corners circular, also on a rectangle from a file that kept
     // an uneven scale in its transform (#442).
     l.fold_scale();
+    let relative = l.radii_relative();
     match &mut **l {
-        LiveShape::Rectangle { radii, kinds, .. } => edit(radii, kinds, corners, radius, kind),
-        LiveShape::Polygon { sides, radii, kinds, .. } => edit_vec(*sides as usize, radii, kinds, corners, radius, kind),
-        LiveShape::Path { base, radii, kinds } => edit_vec(base.anchor_count(), radii, kinds, corners, radius, kind),
+        LiveShape::Rectangle { w, h, radii, kinds, .. } => {
+            let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+            edit(&base, relative, radii, kinds, corners, radius, kind);
+        }
+        LiveShape::Polygon { radius: poly_r, sides, xf, radii, kinds, .. } => {
+            let outline = shapes::polygon(Point::ZERO, *poly_r, *sides, 0.0).transformed(*xf);
+            let n = *sides as usize;
+            radii.resize(n, 0.0);
+            kinds.resize(n, CornerKind::Round);
+            edit(&outline, relative, radii, kinds, corners, radius, kind);
+            trim_vec_radii(radii, kinds);
+        }
+        LiveShape::Star { r1, r2, points, xf, radii, kinds, .. } => {
+            let outline = shapes::star(Point::ZERO, *r1, *r2, *points, 0.0).transformed(*xf);
+            let n = 2 * *points as usize;
+            radii.resize(n, 0.0);
+            kinds.resize(n, CornerKind::Round);
+            edit(&outline, relative, radii, kinds, corners, radius, kind);
+            trim_vec_radii(radii, kinds);
+        }
+        LiveShape::Path { base, radii, kinds, .. } => {
+            let n = base.anchor_count();
+            radii.resize(n, 0.0);
+            kinds.resize(n, CornerKind::Round);
+            edit(base, relative, radii, kinds, corners, radius, kind);
+            trim_vec_radii(radii, kinds);
+        }
         LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
     }
     match live.as_deref_mut() {
-        Some(LiveShape::Path { base, radii, kinds }) if radii.is_empty() && kinds.is_empty() => {
+        Some(LiveShape::Path { base, radii, kinds, .. }) if radii.is_empty() && kinds.is_empty() => {
             *path = std::mem::take(base);
             *live = None;
         }
         Some(l) => *path = l.to_path(),
         None => {}
     }
+}
+
+/// Convert relative `radii` (fractions, one per anchor of the outline) after the outline changed
+/// from `before` to `after`: a corner that straightened keeps its document length as a fraction of
+/// `after`'s length, and a corner that bent again takes that length back as a fraction of its new
+/// maximum. Other radii are left as they are.
+pub fn rebase_relative_radii(before: &PathData, after: &PathData, radii: &mut [f64]) {
+    let (old_corners, new_corners) = (path_corners(before), path_corners(after));
+    let (old_dormant_scale, new_dormant_scale) = (dormant_radius_scale(before), dormant_radius_scale(after));
+    for (index, r) in radii.iter_mut().enumerate() {
+        let old = old_corners.binary_search_by_key(&index, |c| c.index).ok().map(|i| &old_corners[i]);
+        let new = new_corners.binary_search_by_key(&index, |c| c.index).ok().map(|i| &new_corners[i]);
+        match (old, new) {
+            (Some(c), None) => *r = (*r).clamp(0.0, 1.0) * c.max_radius() / new_dormant_scale,
+            (None, Some(c)) => *r = (*r * old_dormant_scale / c.max_radius()).clamp(0.0, 1.0),
+            _ => {}
+        }
+    }
+}
+
+/// Edit the anchors of the uncut outline that `anchors` (of the path as drawn) come from, while the
+/// path keeps its Live Corners: `edit` gets the outline in document space and those of its anchors,
+/// and the path is cut again with the same radii and kinds. A live rectangle or polygon becomes a
+/// [`LiveShape::Path`] with that outline. [`LiveCorners::sources`] before and after the edit map
+/// the anchors as drawn to the corners they come from.
+/// Returns `None`, leaving the path unchanged, when the path has no live shape or
+/// no corner with a radius, or is a rectangle sheared or scaled unevenly.
+pub fn edit_corner_anchors(
+    path: &mut PathData,
+    live: &mut Option<Box<LiveShape>>,
+    anchors: &BTreeSet<AnchorRef>,
+    edit: impl FnOnce(&mut PathData, &BTreeSet<AnchorRef>),
+) -> Option<()> {
+    live.as_ref()?;
+    if let Some(LiveShape::Rectangle { xf, .. }) = live.as_deref() {
+        let [a, b, c, d, _, _] = xf.as_coeffs();
+        let scale = (a * a + b * b).max(c * c + d * d).max(1e-12);
+        if ((a * a + b * b) - (c * c + d * d)).abs() > 1e-9 * scale || (a * c + b * d).abs() > 1e-9 * scale {
+            return None;
+        }
+    }
+    let (mut base, moved, mut radii, kinds, relative) = {
+        let lc = LiveCorners::new(path, live.as_deref())?;
+        // The stored radii decide, not the drawn ones: a corner the edit straightened draws no
+        // arc but keeps its radius, and rounds again when a later edit bends it.
+        if !lc.radii.iter().any(|r| *r > 0.0) {
+            return None;
+        }
+        let moved: BTreeSet<usize> = anchors.iter().filter_map(|(si, ai)| lc.sources.get(*si)?.get(*ai).copied()).collect();
+        if moved.is_empty() {
+            return None;
+        }
+        let mut radii = lc.radii.clone();
+        radii.resize(lc.base.anchor_count(), 0.0);
+        (lc.base.transformed(lc.xf), moved, radii, lc.kinds.clone(), lc.relative)
+    };
+    let mut on_base = BTreeSet::new();
+    let mut k = 0;
+    for (si, sp) in base.subpaths.iter().enumerate() {
+        for ai in 0..sp.anchors.len() {
+            if moved.contains(&k) {
+                on_base.insert((si, ai));
+            }
+            k += 1;
+        }
+    }
+    let before = relative.then(|| base.clone());
+    edit(&mut base, &on_base);
+    if let Some(before) = before {
+        rebase_relative_radii(&before, &base, &mut radii);
+    }
+    let l = LiveShape::Path { base, radii, kinds, radii_relative: relative };
+    *path = l.to_path();
+    *live = Some(Box::new(l));
+    Some(())
 }
 
 #[cfg(test)]
@@ -202,7 +384,14 @@ mod tests {
 
     #[test]
     fn rectangle_corners_map_to_their_anchors() {
-        let l = LiveShape::Rectangle { w: 100.0, h: 50.0, radii: [0.0, 10.0, 0.0, 0.0], kinds: Default::default(), xf: Affine::IDENTITY };
+        let l = LiveShape::Rectangle {
+            w: 100.0,
+            h: 50.0,
+            radii: [0.0, 10.0, 0.0, 0.0],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::IDENTITY,
+        };
         let path = l.to_path();
         let c = LiveCorners::new(&path, Some(&l)).unwrap();
         // Anchors: top-left, the top-right corner's two, bottom-right, bottom-left.
@@ -229,7 +418,7 @@ mod tests {
         let star = shapes::star(Point::new(100.0, 100.0), 50.0, 25.0, 5, 0.0);
         let (mut path, mut live) = (star.clone(), None);
         set_corners(&mut path, &mut live, &set(&[0, 2]), Some(5.0), None);
-        let Some(LiveShape::Path { base, radii, kinds }) = live.as_deref() else { panic!("live corners: {live:?}") };
+        let Some(LiveShape::Path { base, radii, kinds, .. }) = live.as_deref() else { panic!("live corners: {live:?}") };
         assert_eq!((base, radii.len(), kinds.len()), (&star, 10, 0));
         assert_eq!(path.anchor_count(), 12, "two corners cut");
         let c = LiveCorners::new(&path, live.as_deref()).unwrap();
@@ -245,7 +434,8 @@ mod tests {
     /// A polygon's corners are cut in the document and survive a change of sides when shared.
     #[test]
     fn polygon_corners_follow_their_sides() {
-        let mut l = LiveShape::Polygon { radius: 50.0, sides: 6, xf: Affine::translate((100.0, 100.0)), radii: vec![], kinds: vec![] };
+        let mut l =
+            LiveShape::Polygon { radius: 50.0, sides: 6, xf: Affine::translate((100.0, 100.0)), radii: vec![], kinds: vec![], radii_relative: false };
         let (mut path, mut live) = (l.to_path(), Some(Box::new(l.clone())));
         set_corners(&mut path, &mut live, &set(&[0, 1, 2, 3, 4, 5]), Some(8.0), None);
         assert_eq!(path.anchor_count(), 12);
@@ -263,6 +453,95 @@ mod tests {
         assert!(p.transform(Affine::scale_non_uniform(4.0, 1.0)));
         assert!(matches!(&p, LiveShape::Polygon { radii, .. } if (radii[0] - 16.0).abs() < 1e-9));
         assert!(!p.transform(Affine::translate((5.0, 0.0))), "a move needs no new cuts");
+    }
+
+    /// Moving the anchor of the only rounded corner into a straight line and back keeps its
+    /// stored radius, so the corner is rounded again.
+    #[test]
+    fn a_straightened_corner_rounds_again_when_it_bends_back() {
+        let pen = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 80.0)], false));
+        let (mut path, mut live) = (pen.clone(), None);
+        set_corners(&mut path, &mut live, &set(&[1]), Some(10.0), None);
+        let corner = LiveCorners::new(&path, live.as_deref()).unwrap().anchors_of(&set(&[1]));
+        let move_corner = |path: &mut PathData, live: &mut Option<Box<LiveShape>>, to: Point| {
+            let sel = LiveCorners::new(path, live.as_deref()).unwrap().anchors_of(&set(&[1]));
+            let sel = if sel.is_empty() { anchors(&[1]) } else { sel };
+            edit_corner_anchors(path, live, &sel, |base, on_base| {
+                for &(si, ai) in on_base {
+                    if let Some(a) = base.anchor_mut(si, ai) {
+                        (a.p, a.h_in, a.h_out) = (to, to, to);
+                    }
+                }
+            })
+        };
+        assert_eq!(corner.len(), 2, "the corner is cut");
+        // Straight: the corner has nothing to cut.
+        assert!(move_corner(&mut path, &mut live, Point::new(50.0, 40.0)).is_some());
+        assert!(matches!(live.as_deref(), Some(LiveShape::Path { radii, .. }) if radii.get(1) == Some(&10.0)));
+        assert_eq!(LiveCorners::new(&path, live.as_deref()).unwrap().drawn_radius(1), 0.0, "the straight corner draws no arc");
+        // Bent again: the stored radius cuts it again.
+        assert!(move_corner(&mut path, &mut live, Point::new(100.0, 0.0)).is_some(), "the straightened corner stays live");
+        let c = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert!((c.drawn_radius(1) - 10.0).abs() < 1e-6, "the corner keeps its radius: {live:?}");
+
+        for relative in [true, false] {
+            assert!(move_corner(&mut path, &mut live, Point::new(50.0, 40.0)).is_some());
+            assert_eq!(LiveCorners::new(&path, live.as_deref()).unwrap().drawn_radius(1), 0.0);
+            let l = live.as_deref_mut().unwrap();
+            convert_radii_relative(l, relative);
+            assert_eq!(l.radii_relative(), relative);
+            path = l.to_path();
+            assert!(move_corner(&mut path, &mut live, Point::new(100.0, 0.0)).is_some());
+            let c = LiveCorners::new(&path, live.as_deref()).unwrap();
+            assert!((c.drawn_radius(1) - 10.0).abs() < 1e-6, "the corner keeps its radius after changing modes: {live:?}");
+        }
+    }
+
+    #[test]
+    fn relative_radii_scale_with_rectangle_size() {
+        let l = LiveShape::Rectangle {
+            w: 100.0,
+            h: 100.0,
+            radii: [0.25, 0.25, 0.25, 0.25],
+            kinds: Default::default(),
+            radii_relative: true,
+            xf: Affine::IDENTITY,
+        };
+        let path = l.to_path();
+        let c = LiveCorners::new(&path, Some(&l)).unwrap();
+        let r0 = c.drawn_radius(0);
+        let l2 = LiveShape::Rectangle {
+            w: 200.0,
+            h: 200.0,
+            radii: [0.25, 0.25, 0.25, 0.25],
+            kinds: Default::default(),
+            radii_relative: true,
+            xf: Affine::IDENTITY,
+        };
+        let path2 = l2.to_path();
+        let c2 = LiveCorners::new(&path2, Some(&l2)).unwrap();
+        assert!((c2.drawn_radius(0) / r0 - 2.0).abs() < 0.05, "{r0} → {}", c2.drawn_radius(0));
+    }
+
+    #[test]
+    fn convert_between_relative_and_absolute_radii() {
+        let mut l = LiveShape::Rectangle {
+            w: 100.0,
+            h: 50.0,
+            radii: [10.0, 0.0, 0.0, 0.0],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::IDENTITY,
+        };
+        let before = LiveCorners::new(&l.to_path(), Some(&l)).unwrap().drawn_radius(0);
+        convert_radii_relative(&mut l, true);
+        assert!(l.radii_relative());
+        let mid = LiveCorners::new(&l.to_path(), Some(&l)).unwrap().drawn_radius(0);
+        assert!((mid - before).abs() < 0.5);
+        convert_radii_relative(&mut l, false);
+        assert!(!l.radii_relative());
+        let after = LiveCorners::new(&l.to_path(), Some(&l)).unwrap().drawn_radius(0);
+        assert!((after - before).abs() < 0.5);
     }
 
     #[test]
