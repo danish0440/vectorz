@@ -140,6 +140,12 @@ fn units_choose_the_default_scale() {
         assert_eq!((i.unit, i.units.as_str()), (Unit::Millimeters, name));
         assert!((i.scale * pt - 72.0 / 25.4).abs() < 1e-9, "{name}: 1 mm is {} units", i.scale);
     }
+    // Miles and kilometers have no unit of their own, so they read as millimeters at their scale.
+    for (code, name, pt) in [("3", "Miles", 72.0 * 63_360.0), ("7", "Kilometers", 72.0 / 0.0254 * 1e3)] {
+        let i = info(&drawing(&[(9, "$INSUNITS"), (70, code)], &[], &[], LINE)).unwrap();
+        assert_eq!((i.unit, i.units.as_str()), (Unit::Millimeters, name));
+        assert!((i.scale * pt - 72.0 / 25.4).abs() < 1e-9, "{name}: 1 mm is {} units", i.scale);
+    }
     let survey_in = open(&drawing(&[(9, "$INSUNITS"), (70, "22")], &[], &[], LINE), &ImportOptions::default()).document;
     assert!((survey_in.artboards[0].rect.width() - 7200.0144000288).abs() < 1e-6, "{:?}", survey_in.artboards[0].rect);
     let imperial = info(&drawing(&[(9, "$MEASUREMENT"), (70, "0")], &[], &[], LINE)).unwrap();
@@ -240,6 +246,125 @@ fn polyline_bulges_are_exact_arcs() {
     let b = bounds(arc);
     assert!((b.width() - 20.0).abs() < 1e-4 && (b.height() - 10.0).abs() < 1e-4, "{b:?}");
     assert!((b.y1 - height(&doc)).abs() < 1e-4, "the arc's chord is at y 0: {b:?}");
+}
+
+/// The straight segments of the paths of the one object a drawing brings in, in drawing
+/// coordinates (y up), each with its ends in order, sorted.
+fn drawn_edges(r: &Imported) -> Vec<[(i64, i64); 2]> {
+    let doc = &r.document;
+    assert_eq!(doc.layers[0].children().map_or(0, Vec::len), 1, "one object: {:?}", r.warnings);
+    let h = height(doc);
+    let at = |p: Point| (p.x.round() as i64, (h - p.y).round() as i64);
+    let mut edges = vec![];
+    for n in leaves(doc) {
+        let NodeKind::Path { path, .. } = &n.kind else { panic!("not a path: {:?}", n.kind) };
+        for s in path.to_bezpath().segments() {
+            let kurbo::PathSeg::Line(l) = s else { panic!("not a line: {s:?}") };
+            edges.push([at(l.p0), at(l.p1)]);
+        }
+    }
+    sorted(edges)
+}
+
+/// Edges with their ends in order, sorted.
+fn sorted(mut e: Vec<[(i64, i64); 2]>) -> Vec<[(i64, i64); 2]> {
+    for x in &mut e {
+        x.sort_unstable();
+    }
+    e.sort_unstable();
+    e
+}
+
+fn vertex(flags: &'static str, x: &'static str, y: &'static str, z: &'static str) -> [(i32, &'static str); 5] {
+    [(0, "VERTEX"), (70, flags), (10, x), (20, y), (30, z)]
+}
+
+#[test]
+fn polyface_meshes_draw_their_faces_visible_edges_from_above() {
+    // A square at two heights as two triangles sharing a hidden diagonal, and a face naming a
+    // vertex the mesh doesn't have.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "64"), (71, "4"), (72, "3")];
+    for (x, y, z) in [("0", "0", "5"), ("10", "0", "5"), ("10", "10", "0"), ("0", "10", "0")] {
+        e.extend(vertex("192", x, y, z));
+    }
+    for f in [["1", "2", "-3"], ["3", "4", "-1"], ["1", "2", "9"]] {
+        e.extend(vertex("128", "0", "0", "0"));
+        e.extend([(71, f[0]), (72, f[1]), (73, f[2])]);
+    }
+    e.push((0, "SEQEND"));
+    let r = open(&entities(&e), &points());
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(drawn_edges(&r), square, "the outline without the diagonal");
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // With every edge visible, each face is a closed outline.
+    let e: Vec<(i32, &str)> = e.iter().map(|&(c, v)| (c, v.trim_start_matches('-'))).collect();
+    let r = open(&entities(&e), &points());
+    let diagonal = drawn_edges(&r).iter().filter(|e| **e == [(0, 0), (10, 10)]).count();
+    assert_eq!(diagonal, 2, "the diagonal, once per face");
+    let faces = leaves(&r.document);
+    assert_eq!(faces.len(), 2);
+    assert!(faces.iter().all(|f| f.path_data().is_some_and(|p| p.subpaths.iter().all(|s| s.closed))));
+}
+
+#[test]
+fn polygon_meshes_draw_their_m_and_n_lines_from_above() {
+    // Rows of 3 vertices: N runs along x, M along y.
+    let grid = |flags: &'static str, m: &'static str, n: &'static str, rows: &[&'static str]| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, flags), (71, m), (72, n)];
+        for y in rows {
+            for x in ["0", "10", "20"] {
+                e.extend(vertex("64", x, y, "7"));
+            }
+        }
+        e.push((0, "SEQEND"));
+        e
+    };
+    let edges = |e: &[(i32, &str)]| drawn_edges(&open(&entities(e), &points()));
+    let rows = vec![[(0, 0), (10, 0)], [(10, 0), (20, 0)], [(0, 10), (10, 10)], [(10, 10), (20, 10)]];
+    let cols = vec![[(0, 0), (0, 10)], [(10, 0), (10, 10)], [(20, 0), (20, 10)]];
+    let open_grid = sorted([rows.clone(), cols.clone()].concat());
+    assert_eq!(edges(&grid("16", "2", "3", &["0", "10"])), open_grid);
+    // Closed in N (32): each row joins its last vertex to its first.
+    let wrap = vec![[(20, 0), (0, 0)], [(20, 10), (0, 10)]];
+    assert_eq!(edges(&grid("48", "2", "3", &["0", "10"])), sorted([rows, cols, wrap].concat()));
+    // Closed in M (1): each column joins its last vertex to its first.
+    let tall = edges(&grid("17", "3", "3", &["0", "10", "20"]));
+    for e in [[(0, 0), (0, 20)], [(10, 0), (10, 20)], [(20, 0), (20, 20)]] {
+        assert_eq!(tall.iter().filter(|x| **x == e).count(), 1, "{e:?} in {tall:?}");
+    }
+    // A smoothed mesh draws its surface (73 by 74 vertices), not the frame before it, even when
+    // the frame (3 by 2) has as many vertices.
+    let mut e: Vec<(i32, &str)> = vec![(0, "POLYLINE"), (66, "1"), (70, "20"), (71, "3"), (72, "2"), (73, "2"), (74, "3"), (75, "6")];
+    for (x, y) in [("-50", "-50"), ("50", "-50"), ("-50", "0"), ("50", "0"), ("-50", "50"), ("50", "50")] {
+        e.extend(vertex("80", x, y, "0"));
+    }
+    e.extend_from_slice(&grid("16", "2", "3", &["0", "10"])[5..]);
+    assert_eq!(edges(&e), open_grid);
+    // When the surface counts (2 by 4) don't fit, the frame's (3 by 2) don't describe the surface
+    // vertices either: the mesh is left out with a warning.
+    let i = e.iter().position(|t| *t == (74, "3")).unwrap_or_else(|| panic!("no group 74 in {e:?}"));
+    e[i] = (74, "4");
+    let r = open(&entities(&e), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+    // Vertices that don't fill the grid: the mesh is left out with a warning.
+    let r = open(&entities(&grid("16", "2", "4", &["0", "10"])), &points());
+    assert!(leaves(&r.document).is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("vertices are missing")), "{:?}", r.warnings);
+}
+
+#[test]
+fn three_d_faces_leave_out_their_hidden_edges() {
+    let edges = |hidden: &'static str| {
+        let mut e: Vec<(i32, &str)> = vec![(0, "3DFACE"), (70, hidden)];
+        e.extend([(10, "0"), (20, "0"), (11, "10"), (21, "0"), (12, "10"), (22, "10"), (13, "0"), (23, "10")]);
+        drawn_edges(&open(&entities(&e), &points()))
+    };
+    let square = sorted(vec![[(0, 0), (10, 0)], [(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]);
+    assert_eq!(edges("0"), square);
+    // Bit 0 hides the edge from the first corner, bit 2 the one from the third.
+    assert_eq!(edges("1"), sorted(vec![[(10, 0), (10, 10)], [(10, 10), (0, 10)], [(0, 10), (0, 0)]]));
+    assert_eq!(edges("5"), sorted(vec![[(10, 0), (10, 10)], [(0, 10), (0, 0)]]));
 }
 
 #[test]
@@ -378,6 +503,27 @@ fn solid_hatches_fill_and_pattern_hatches_outline() {
     let [square] = &leaves(&doc)[..] else { panic!() };
     assert_eq!(bounds(square).area(), 100.0);
     assert!(square.appearance.fill().is_some_and(|f| !f.paint.is_none()));
+}
+
+#[test]
+fn hatch_declaring_many_absent_source_handles_parses_quickly() {
+    let base = hatch("1");
+    let at = |code: i32, from: usize| from + base[from..].iter().position(|p| p.0 == code).unwrap();
+    let first = at(92, 0);
+    let end = at(97, first) + 1;
+    let mut boundary = base[first..end].to_vec();
+    *boundary.last_mut().unwrap() = (97, "10000000");
+    let n = 300;
+    let mut e: Vec<(i32, &'static str)> = base[..first].to_vec();
+    e[at(91, 0)] = (91, "300");
+    for _ in 0..n {
+        e.extend_from_slice(&boundary);
+    }
+    e.extend_from_slice(&base[end..]);
+    let start = std::time::Instant::now();
+    let r = open(&entities(&e), &points());
+    assert!(start.elapsed() < std::time::Duration::from_millis(400), "took {:?}", start.elapsed());
+    assert_eq!(r.document.layers[0].children().unwrap().len(), 1, "{:?}", r.warnings);
 }
 
 /// A solid hatch: a loop of a line and a spline edge (`fit` its fit data, if any), followed by
@@ -713,6 +859,28 @@ fn by_block_colours_make_a_symbol_per_look() {
 }
 
 #[test]
+fn many_by_block_looks_import_in_linear_time() {
+    let by_block: &[(i32, &str)] = &[(0, "LINE"), (8, "0"), (62, "0"), (10, "5"), (20, "5"), (11, "15"), (21, "5")];
+    let n = 4000;
+    let mut inserts: Vec<(i32, &'static str)> = vec![];
+    for i in 0..n {
+        let colour: &'static str = Box::leak((i + 1).to_string().into_boxed_str());
+        inserts.extend([(0, "INSERT"), (2, "Door"), (420, colour), (10, "0"), (20, "0")]);
+    }
+    let text = with_door(by_block, &inserts);
+    build::SYMBOL_NAMES_TRIED.with(|t| t.set(0));
+    let doc = open(&text, &points()).document;
+    let tried = build::SYMBOL_NAMES_TRIED.with(std::cell::Cell::get);
+    let mut names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), n);
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), n, "names stay unique");
+    // Each symbol after the first tries its label and then the next free suffix.
+    assert!(tried < 2 * n, "{tried} names tried for {n} symbols");
+}
+
+#[test]
 fn array_inserts_attributes_and_dimensions() {
     let inserts = [
         (0, "INSERT"),
@@ -755,6 +923,48 @@ fn array_inserts_attributes_and_dimensions() {
     let doc = open(&drawing(&[], &[], &blocks, &dims), &points()).document;
     assert!(doc.symbols.is_empty());
     assert_eq!(bounds(&leaves(&doc)[0]).width(), 50.0);
+}
+
+#[test]
+fn nested_array_inserts_of_nothing_stop_at_the_work_budget() {
+    let block = |name: &'static str, inner: Option<&'static str>| {
+        let mut b = vec![(0, "BLOCK"), (2, name), (70, "1"), (10, "0"), (20, "0")];
+        if let Some(i) = inner {
+            b.extend([(0, "INSERT"), (2, i), (10, "0"), (20, "0"), (70, "300"), (44, "1")]);
+        }
+        b.push((0, "ENDBLK"));
+        b
+    };
+    let mut blocks = block("*A", Some("*B"));
+    blocks.extend(block("*B", Some("*C")));
+    blocks.extend(block("*C", None));
+    let top = [(0, "INSERT"), (2, "*A"), (10, "0"), (20, "0"), (70, "300"), (44, "1")];
+    let r = open(&drawing(&[], &[], &blocks, &top), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn an_array_of_a_large_anonymous_block_stops_at_the_path_element_budget() {
+    // A 2,000-vertex polyline in *U1, placed in a 100 × 10 array: 2,000,000 path elements when
+    // every cell is copied, twice the budget tests import with.
+    let mut owned: Vec<(i32, String)> = vec![(0, "BLOCK".into()), (2, "*U1".into()), (70, "1".into()), (10, "0".into()), (20, "0".into())];
+    owned.extend([(0, "LWPOLYLINE".into()), (90, "2000".into()), (70, "0".into())]);
+    for i in 0..2000 {
+        owned.extend([(10, i.to_string()), (20, (i % 2).to_string())]);
+    }
+    owned.push((0, "ENDBLK".into()));
+    let blocks: Vec<(i32, &str)> = owned.iter().map(|(c, v)| (*c, v.as_str())).collect();
+    let inserts = [(0, "INSERT"), (2, "*U1"), (10, "0"), (20, "0"), (70, "100"), (71, "10"), (44, "2000"), (45, "2")];
+    let r = open(&drawing(&[], &[], &blocks, &inserts), &points());
+    let mut elements = 0;
+    r.document.walk(|n| {
+        if let NodeKind::Path { path, .. } = &n.kind {
+            elements += path.to_bezpath().elements().len();
+        }
+    });
+    assert!(elements > 0);
+    assert!(elements <= 1_000_000, "{elements} path elements");
+    assert!(r.warnings.iter().any(|w| w.contains("path points")), "{:?}", r.warnings);
 }
 
 #[test]
@@ -913,7 +1123,12 @@ fn binary_dwg_damaged_and_foreign_files() {
     binary.extend([0u8; 40]);
     assert!(is_dxf(&binary));
     let e = import(&binary, &ImportOptions::default()).unwrap_err();
-    assert!(e.contains("binary DXF") && e.contains("ASCII"), "{e}");
+    assert!(e.contains("binary DXF") && e.contains("damaged"), "{e}");
+    // A binary DXF opens as its ASCII form does.
+    let ascii = entities(LINE);
+    let tags = craft_dxf::parse(&ascii).unwrap();
+    let r = open(&craft_dxf::write_binary(&tags, true).unwrap(), &points());
+    assert_eq!(leaves(&r.document).len(), 1);
     let e = import(b"AC1032\x00\x00\x00", &ImportOptions::default()).unwrap_err();
     assert!(e.contains("DWG"), "{e}");
     for junk in [&b""[..], b"hello", b"<svg/>", b"999\nnote\n"] {
@@ -962,6 +1177,34 @@ fn drawings_the_export_writes_read_back() {
             let w = stroked.appearance.stroke().unwrap().width;
             assert!((w - 2.0).abs() < 0.2, "{version:?}: lineweight {w}");
         }
+    }
+}
+
+#[test]
+fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut b = kurbo::BezPath::new();
+    b.move_to((20.0, 30.0));
+    b.line_to((120.0, 70.0));
+    let id = doc.alloc_id();
+    let black = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 1.0);
+    doc.insert(Some(layer), 0, Node::path(id, vectorz_geom::PathData::from_bezpath(&b), black)).unwrap();
+    for version in crate::DxfVersion::ALL.into_iter().filter(|v| v.r2000()) {
+        let opts = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let out = crate::export(&doc, &opts).unwrap();
+        assert!(std::str::from_utf8(&out.bytes).unwrap().contains("\nLINE\n"), "{version:?}");
+        let back = open(&out.bytes, &points());
+        let art = leaves(&back.document);
+        assert_eq!(art.len(), 1, "{version:?}");
+        let path = art[0].path_data().unwrap();
+        assert_eq!(path.subpaths.len(), 1, "{version:?}");
+        assert!(!path.subpaths[0].closed, "{version:?}");
+        let shift = Affine::translate((0.0, 100.0 - height(&back.document)));
+        let points = path_points(&art[0]);
+        assert_eq!(points.len(), 17, "{version:?}: one segment");
+        let ends = [shift * points[0], shift * points[16]];
+        assert!(ends[0].distance(Point::new(20.0, 30.0)) < 1e-6 && ends[1].distance(Point::new(120.0, 70.0)) < 1e-6, "{version:?}: {ends:?}");
     }
 }
 
@@ -1018,4 +1261,220 @@ fn entities_extruded_along_minus_z_are_mirrored() {
     let doc = open(&entities(&e), &points()).document;
     let b = bounds(&leaves(&doc)[0]);
     assert!((b.center().x + 50.0).abs() < 1e-6, "the centre's x is mirrored: {b:?}");
+}
+
+/// A drawing with one paper block record (handle `A`) and a LAYOUT object per name.
+fn with_layouts(names: &[String]) -> Vec<u8> {
+    let mut s = String::from(
+        "  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nBLOCK_RECORD\n  0\nBLOCK_RECORD\n  5\nA\n  2\n*Paper_Space\n  0\nENDTAB\n  0\nENDSEC\n  0\nSECTION\n  2\nOBJECTS\n",
+    );
+    for n in names {
+        s.push_str(&format!("  0\nLAYOUT\n100\nAcDbLayout\n  1\n{n}\n330\nA\n"));
+    }
+    s.push_str("  0\nENDSEC\n  0\nEOF\n");
+    s.into_bytes()
+}
+
+#[test]
+fn many_paper_layouts_are_read_in_linear_time() {
+    let names: Vec<String> = (0..10_000).map(|i| format!("L{i}")).collect();
+    let bytes = with_layouts(&names);
+    reader::LAYOUT_NAME_COMPARISONS.with(|c| c.set(0));
+    let info = info(&bytes).unwrap();
+    let compared = reader::LAYOUT_NAME_COMPARISONS.with(std::cell::Cell::get);
+    assert_eq!(info.layouts.len(), names.len() + 1);
+    assert!(compared <= names.len(), "layout de-duplication compared {compared} names for {} layouts", names.len());
+}
+
+#[test]
+fn paper_layout_names_are_unique_ignoring_case() {
+    let names = ["Layout1", "LAYOUT1", "Other"].map(String::from);
+    let info = info(&with_layouts(&names)).unwrap();
+    assert_eq!(info.layouts, ["Model", "Layout1", "Other"]);
+}
+
+#[test]
+fn many_array_inserts_of_a_missing_block_stay_bounded() {
+    let one = [(0, "INSERT"), (8, "0"), (2, "NOPE"), (10, "0"), (20, "0"), (70, "100"), (71, "100"), (44, "1"), (45, "1")];
+    let e: Vec<(i32, &str)> = (0..3000).flat_map(|_| one).collect();
+    let bytes = entities(&e);
+    let tags = craft_dxf::parse(&bytes).unwrap();
+    let d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
+    let model = d.layout("Model").or(d.layouts.first()).unwrap();
+    let mut conv = entity::Converter::default();
+    let items = conv.items(&d.layout_records(model));
+    assert_eq!(items.len(), 3000);
+    let total: usize = items.iter().map(|i| if let entity::Geom::Insert(ins) = &i.geom { ins.cells.len() } else { 0 }).sum();
+    assert!(total <= 2_000_000 + 3000, "total cells materialised: {total}");
+    assert!(conv.warnings.iter().any(|w| w.contains("array inserts")), "{:?}", conv.warnings);
+}
+
+#[test]
+fn dashed_lines_past_the_dash_budget_are_drawn_solid() {
+    // 600 lines of a two-length linetype: 1,200 dash lengths, past the 1,000 tests import with.
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    let line = [(0, "LINE"), (6, "DASHED"), (10, "0"), (20, "0"), (11, "100"), (21, "0")];
+    let e: Vec<(i32, &str)> = (0..600).flat_map(|_| line).collect();
+    let r = open(&drawing(&[], &tables, &[], &e), &points());
+    let (mut dashed, mut solid, mut kept) = (0, 0, 0);
+    r.document.walk(|n| {
+        if let NodeKind::Path { .. } = n.kind {
+            match n.appearance.stroke().and_then(|s| s.dash.as_ref()) {
+                Some(d) => {
+                    dashed += 1;
+                    kept += d.pattern.len();
+                }
+                None => solid += 1,
+            }
+        }
+    });
+    assert_eq!(dashed + solid, 600);
+    assert!(dashed > 0 && solid > 0, "{dashed} dashed, {solid} solid");
+    assert!(kept <= 1_000, "{kept} dash lengths kept");
+    assert!(r.warnings.iter().any(|w| w.contains("drawn solid")), "{:?}", r.warnings);
+}
+
+/// The bytes of text in the document's text objects.
+fn text_bytes(doc: &Document) -> usize {
+    let mut bytes = 0;
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            bytes += t.runs.iter().map(|r| r.text.len()).sum::<usize>();
+        }
+    });
+    bytes
+}
+
+#[test]
+fn text_copied_into_array_cells_stops_at_the_text_budget() {
+    // 1,000 characters of text in an anonymous block placed 10 × 10: 100 KB of copies, past the
+    // 64 KB tests import with.
+    let long = "x".repeat(1000);
+    let blocks =
+        [(0, "BLOCK"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0"), (0, "TEXT"), (10, "0"), (20, "0"), (40, "1"), (1, long.as_str()), (0, "ENDBLK")];
+    let insert = [(0, "INSERT"), (2, "*U1"), (10, "0"), (20, "0"), (70, "10"), (71, "10"), (44, "1"), (45, "1")];
+    let r = open(&drawing(&[], &[], &blocks, &insert), &points());
+    let bytes = text_bytes(&r.document);
+    assert!(bytes > 0, "some copies are kept");
+    assert!(bytes <= 64 << 10, "{bytes} bytes of text");
+    assert!(r.warnings.iter().any(|w| w.contains("64 MB of text")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_text_style_naming_an_overlong_font_family_takes_the_default() {
+    let family = "F".repeat(10_000);
+    let tables = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Big"), (3, "x.ttf"), (1001, "ACAD"), (1000, family.as_str()), (0, "ENDTAB")];
+    let e = [(0, "TEXT"), (10, "0"), (20, "0"), (40, "1"), (1, "Hi"), (7, "Big")];
+    let doc = open(&drawing(&[], &tables, &[], &e), &points()).document;
+    let mut families = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            families.extend(t.runs.iter().map(|r| r.style.font_family.clone()));
+        }
+    });
+    assert_eq!(families, [vectorz_doc::CharStyle::default().font_family]);
+}
+
+#[test]
+fn symbol_instances_of_a_long_block_name_stop_at_the_text_budget() {
+    // A 1,000-byte block name placed 10 × 10: each instance keeps its own copy of the name.
+    let name = "N".repeat(1000);
+    let blocks = [(0, "BLOCK"), (2, name.as_str()), (10, "0"), (20, "0"), (0, "LINE"), (10, "0"), (20, "0"), (11, "1"), (21, "0"), (0, "ENDBLK")];
+    let insert = [(0, "INSERT"), (2, name.as_str()), (10, "0"), (20, "0"), (70, "10"), (71, "10"), (44, "2"), (45, "2")];
+    let r = open(&drawing(&[], &[], &blocks, &insert), &points());
+    let mut instances = 0;
+    r.document.walk(|n| {
+        if let NodeKind::SymbolInstance { .. } = n.kind {
+            instances += 1;
+        }
+    });
+    assert!(instances > 0 && instances < 100, "{instances} instances");
+    assert!(r.warnings.iter().any(|w| w.contains("64 MB of text")), "{:?}", r.warnings);
+}
+
+#[test]
+fn arrays_of_blocks_of_hidden_art_stop_at_the_work_budget() {
+    // 500 lines on a hidden layer in an anonymous block placed 50 × 50: they make nothing, but
+    // each placement looks at all of them (1,250,000 items, past the 1,000,000 tests import with).
+    let tables = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (0, "ENDTAB")];
+    let mut blocks = vec![(0, "BLOCK"), (2, "*U1"), (70, "1"), (10, "0"), (20, "0")];
+    for _ in 0..500 {
+        blocks.extend([(0, "LINE"), (8, "Off"), (10, "0"), (20, "0"), (11, "1"), (21, "0")]);
+    }
+    blocks.push((0, "ENDBLK"));
+    let insert = [(0, "INSERT"), (2, "*U1"), (10, "0"), (20, "0"), (70, "50"), (71, "50"), (44, "1"), (45, "1")];
+    let r = open(&drawing(&[], &tables, &blocks, &insert), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("too much work")), "{:?}", r.warnings);
+}
+
+#[test]
+fn dashed_compound_paths_charge_every_copy_of_their_pattern() {
+    // 100 pattern hatches of 9 loops in a two-length linetype: each keeps its dashes on the
+    // compound path and on each loop, 2,000 dash lengths, past the 1,000 tests import with.
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    let corners = ["0", "10", "20", "30", "40", "50", "60", "70", "80", "90"];
+    let mut hatch = vec![(0, "HATCH"), (6, "DASHED"), (10, "0"), (20, "0"), (30, "0"), (2, "ANSI31"), (70, "0"), (71, "0"), (91, "9")];
+    for i in 0..9 {
+        let (a, b) = (corners[i], corners[i + 1]);
+        hatch.extend([
+            (92, "2"),
+            (72, "0"),
+            (73, "1"),
+            (93, "4"),
+            (10, a),
+            (20, "0"),
+            (10, b),
+            (20, "0"),
+            (10, b),
+            (20, "5"),
+            (10, a),
+            (20, "5"),
+            (97, "0"),
+        ]);
+    }
+    hatch.extend([(75, "0"), (76, "1"), (98, "0")]);
+    let e: Vec<(i32, &str)> = (0..100).flat_map(|_| hatch.iter().copied()).collect();
+    let r = open(&drawing(&[], &tables, &[], &e), &points());
+    let (mut compounds, mut kept) = (0, 0);
+    r.document.walk(|n| {
+        compounds += usize::from(matches!(n.kind, NodeKind::Compound { .. }));
+        kept += n.appearance.stroke().and_then(|s| s.dash.as_ref()).map_or(0, |d| d.pattern.len());
+    });
+    assert_eq!(compounds, 100, "{:?}", r.warnings);
+    assert!(kept > 0 && kept <= 1_000, "{kept} dash lengths kept");
+    assert!(r.warnings.iter().any(|w| w.contains("drawn solid")), "{:?}", r.warnings);
+}
+
+#[test]
+fn symbols_of_a_long_block_name_stop_at_the_text_budget() {
+    // A 1,000-byte block name inserted in 100 colours its art takes: a symbol per colour, each
+    // keeping its own copy of the name, past the 64 KB tests import with.
+    let name = "N".repeat(1000);
+    let blocks = [
+        (0, "BLOCK"),
+        (2, name.as_str()),
+        (10, "0"),
+        (20, "0"),
+        (0, "LINE"),
+        (8, "0"),
+        (62, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "1"),
+        (21, "0"),
+        (0, "ENDBLK"),
+    ];
+    let colours: Vec<String> = (1..=100).map(|c| c.to_string()).collect();
+    let inserts: Vec<(i32, &str)> =
+        colours.iter().flat_map(|c| [(0, "INSERT"), (2, name.as_str()), (62, c.as_str()), (10, "0"), (20, "0")]).collect();
+    let r = open(&drawing(&[], &[], &blocks, &inserts), &points());
+    let mut bytes: usize = r.document.symbols.iter().map(|s| s.name.len()).sum();
+    r.document.walk(|n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            bytes += symbol.len();
+        }
+    });
+    assert!(!r.document.symbols.is_empty());
+    assert!(bytes <= 64 << 10, "{bytes} bytes of symbol names");
+    assert!(r.warnings.iter().any(|w| w.contains("64 MB of text")), "{:?}", r.warnings);
 }

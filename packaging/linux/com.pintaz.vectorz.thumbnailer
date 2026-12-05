@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=vectorz-cli
+Exec=vectorz-cli thumbnail --size %s %i %o
+MimeType=application/x-vectorz;application/x-vectorz-template;
