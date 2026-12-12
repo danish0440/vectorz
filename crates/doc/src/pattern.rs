@@ -11,12 +11,15 @@
 //! **Repeats.** A [`RepeatSpec`] holds source art and a radial / grid / mirror arrangement; the
 //! instances are the source under [`repeat_transforms`] (evaluated on demand like blends).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorz_color::Paint;
-use vectorz_geom::{Affine, Point, Rect, Vec2};
 
+use crate::Document;
 use crate::appearance::AppearanceItem;
 use crate::node::{Node, NodeId, NodeKind};
 
@@ -108,6 +111,29 @@ impl TileType {
     }
 }
 
+/// Do boxes `a` and `b` touch or overlap?
+fn near(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0
+}
+
+/// Instance indices `(i0, i1, j0, j1)`: columns `i0..=i1` of rows `j0..=j1`.
+type IndexRange = (i64, i64, i64, i64);
+
+/// The integers in the closed ranges `spans`, each once, ascending (`up`) or descending.
+fn walk(spans: impl IntoIterator<Item = (i64, i64)>, up: bool) -> Vec<i64> {
+    let mut spans: Vec<(i64, i64)> = spans.into_iter().collect();
+    spans.sort_unstable();
+    let mut out: Vec<i64> = vec![];
+    for (a, b) in spans {
+        let a = out.last().map_or(a, |&l| a.max(l + 1));
+        out.extend(a..=b);
+    }
+    if !up {
+        out.reverse();
+    }
+    out
+}
+
 /// Position of instance (column `i`, row `j`) for a `w`×`h` tile. `(0, 0)` is at the origin.
 pub fn tile_offset(tt: TileType, w: f64, h: f64, i: i64, j: i64) -> Vec2 {
     let (i_f, j_f) = (i as f64, j as f64);
@@ -170,6 +196,10 @@ pub struct PatternDef {
     /// Size Tile to Art: the tile is the art bounds grown by the spacing.
     #[serde(default)]
     pub size_tile_to_art: bool,
+    /// Move Tile with Art: in pattern editing mode, a move of all of the tile art moves the tile by
+    /// the same offset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_tile_with_art: bool,
     #[serde(default)]
     pub h_spacing: f64,
     #[serde(default)]
@@ -199,6 +229,7 @@ impl PatternDef {
             art,
             overlap: Overlap::default(),
             size_tile_to_art: false,
+            move_tile_with_art: false,
             h_spacing: 0.0,
             v_spacing: 0.0,
             copies: 5,
@@ -215,7 +246,7 @@ impl PatternDef {
     }
     /// Visual bounds of the art (stroke included).
     pub fn art_bounds(&self) -> Option<Rect> {
-        self.art.iter().fold(None, |acc, n| vectorz_geom::union_opt(acc, n.visual_bounds()))
+        self.art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
     }
     /// Re-derive the tile from the art (Size Tile to Art).
     pub fn fit_tile_to_art(&mut self) {
@@ -243,43 +274,83 @@ impl PatternDef {
     /// Offsets (pattern space) of every instance whose art touches `region` (pattern space), in
     /// paint order: the instances "in front" per [`Overlap`] come last.
     pub fn offsets_covering(&self, region: Rect) -> Vec<Vec2> {
-        let (w, h) = (self.width(), self.height());
-        // Art extent relative to the tile's origin (at least the tile itself).
-        let ab = self.art_bounds().unwrap_or(self.tile).union(self.tile) - self.tile.origin().to_vec2();
-        let (sx, sy) = self.tile_type.steps(w, h);
-        // Shifts of brick/hex rows or columns are < one tile.
-        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
-        // one with more than 250,000 positions or none.
-        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
-        let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
-            index(((region.x0 - ab.x1 - w) / sx).floor()),
-            index(((region.x1 - ab.x0 + w) / sx).ceil()),
-            index(((region.y0 - ab.y1 - h) / sy).floor()),
-            index(((region.y1 - ab.y0 + h) / sy).ceil()),
-        ) else {
+        let Some((boxes, ranges)) = self.covering_ranges(region) else {
             return vec![];
         };
-        let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
-        let (ni, nj) = (i1.saturating_sub(i0), j1.saturating_sub(j0));
-        if ni < 1 || nj < 1 || ni.saturating_mul(nj) > 250_000 {
-            return vec![];
-        }
-        let mut out = vec![];
-        let rows: Vec<i64> = if self.overlap.bottom_in_front { (j0..=j1).collect() } else { (j0..=j1).rev().collect() };
-        for &j in &rows {
-            let cols: Vec<i64> = if self.overlap.right_in_front { (i0..=i1).collect() } else { (i0..=i1).rev().collect() };
-            for i in cols {
-                let o = self.offset(i, j);
+        let hits = |o: Vec2| {
+            boxes.iter().any(|&ab| {
                 let r = ab + o;
-                if r.x0 < region.x1 && r.x1 > region.x0 && r.y0 < region.y1 && r.y1 > region.y0 {
+                r.x0 < region.x1 && r.x1 > region.x0 && r.y0 < region.y1 && r.y1 > region.y0
+            })
+        };
+        // Paint order: rows, then columns, each in the order [`Overlap`] puts in front last. The
+        // walk visits each position of the boxes' ranges once, and none between them; the hits come
+        // in that order, with no set and no sort of the hits.
+        let mut out = vec![];
+        for j in walk(ranges.iter().map(|r| (r.2, r.3)), self.overlap.bottom_in_front) {
+            let cols = ranges.iter().filter(|r| (r.2..=r.3).contains(&j)).map(|r| (r.0, r.1));
+            for i in walk(cols, self.overlap.right_in_front) {
+                let o = self.offset(i, j);
+                if hits(o) {
                     out.push(o);
                 }
             }
         }
         out
     }
+    /// The boxes (pattern space, relative to an instance's offset) [`Self::offsets_covering`]
+    /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
+    /// `None` where it places nothing.
+    fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
+        let (w, h) = (self.width(), self.height());
+        let origin = self.tile.origin().to_vec2();
+        // An instance is counted where the box round its art and its tile reaches the region: the
+        // art's own box can fall short of what the art paints (effects, symbol instances measured
+        // without their symbols), and the box round both reaches farther.
+        // Art that lies more than a tile's size from its tile (images in the tiles of some .ai
+        // files come in thousands of points away) is counted where its own box or the tile
+        // reaches the region, each apart: the box round both would count every position in
+        // between, thousands of instances whose art lies far outside the region. There, what
+        // paints outside both boxes isn't counted.
+        let tile = self.tile - origin;
+        let boxes = match self.art_bounds().map(|b| b - origin) {
+            Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
+            Some(art) => vec![art, tile],
+            None => vec![tile],
+        };
+        let (sx, sy) = self.tile_type.steps(w, h);
+        // Shifts of brick/hex rows or columns are < one tile.
+        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
+        // one with no positions, or whose walk would visit more than 250,000 positions for any box
+        // or for all boxes together (positions both boxes' ranges hold count once). Ranges are
+        // inclusive: `i0..=i1` is `i1 - i0 + 1` columns.
+        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
+        let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
+        let mut total = 0i64;
+        for ab in &boxes {
+            let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
+                index(((region.x0 - ab.x1 - w) / sx).floor()),
+                index(((region.x1 - ab.x0 + w) / sx).ceil()),
+                index(((region.y0 - ab.y1 - h) / sy).floor()),
+                index(((region.y1 - ab.y0 + h) / sy).ceil()),
+            ) else {
+                return None;
+            };
+            let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
+            let span = |a: i64, b: i64| b.saturating_sub(a).saturating_add(1).max(0);
+            let (ni, nj) = (span(i0, i1), span(j0, j1));
+            // Each box is checked alone first: counts that saturate would cancel in the total.
+            if i1 <= i0 || j1 <= j0 || ni.saturating_mul(nj) > 250_000 {
+                return None;
+            }
+            let shared: i64 = ranges.iter().map(|r| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)))).sum();
+            total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
+            ranges.push((i0, i1, j0, j1));
+        }
+        (total <= 250_000).then_some((boxes, ranges))
+    }
     /// Offsets of the pattern-editing preview copies (`copies`×`copies` around the tile, the
-    /// centre `(0, 0)` excluded).
+    /// centre `(0, 0)` excluded), in row-major order (not paint order).
     pub fn preview_offsets(&self) -> Vec<Vec2> {
         let k = (self.copies.clamp(1, 15) / 2) as i64;
         let mut out = vec![];
@@ -291,6 +362,38 @@ impl PatternDef {
             }
         }
         out
+    }
+    /// Offsets of every pattern-editing preview copy, including the centre tile, in the same paint
+    /// order [`offsets_covering`] uses for [`Overlap`].
+    pub fn preview_offsets_in_paint_order(&self) -> Vec<Vec2> {
+        let k = (self.copies.clamp(1, 15) / 2) as i64;
+        let (i0, i1, j0, j1) = (-k, k, -k, k);
+        let mut out = vec![];
+        let rows: Vec<i64> = if self.overlap.bottom_in_front { (j0..=j1).collect() } else { (j0..=j1).rev().collect() };
+        for &j in &rows {
+            let cols: Vec<i64> = if self.overlap.right_in_front { (i0..=i1).collect() } else { (i0..=i1).rev().collect() };
+            for i in cols {
+                out.push(self.offset(i, j));
+            }
+        }
+        out
+    }
+    /// Preview copies drawn before and after the centre tile in [`Self::preview_offsets_in_paint_order`],
+    /// for one dimmed composite each (the centre tile is drawn at full strength between them).
+    pub fn preview_offsets_dimmed_sides(&self) -> (Vec<Vec2>, Vec<Vec2>) {
+        let mut before = vec![];
+        let mut after = vec![];
+        let mut past_center = false;
+        for o in self.preview_offsets_in_paint_order() {
+            if o.x == 0.0 && o.y == 0.0 {
+                past_center = true;
+            } else if past_center {
+                after.push(o);
+            } else {
+                before.push(o);
+            }
+        }
+        (before, after)
     }
     /// Instances covering `region` (document space) as plain nodes for a pattern painted with
     /// `paint_xf` (pattern space → document), fresh-id-less (id 0). Used by exporters and Distort
@@ -385,9 +488,13 @@ pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
 }
 
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
-/// everything inside it, and the art stays where it is.
+/// everything inside it, and the art stays where it is. A generated art object keeps the move, so
+/// its art drawn again has its tiles moved too.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     transform_pattern_paints(n, m);
+    if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
+        g.pattern_transform = m * g.pattern_transform;
+    }
     for c in n.children_mut().into_iter().flatten() {
         transform_patterns_only(Arc::make_mut(c), m);
     }
@@ -467,12 +574,100 @@ impl RepeatKind {
             RepeatKind::Mirror { .. } => "Mirror Repeat",
         }
     }
+    /// How many instances [`repeat_transforms`] makes (with its clamps).
+    fn count(&self) -> usize {
+        match self {
+            RepeatKind::Radial { instances, .. } => (*instances).clamp(1, 1000) as usize,
+            RepeatKind::Grid { rows, cols, .. } => (*rows).clamp(1, 500) as usize * (*cols).clamp(1, 500) as usize,
+            RepeatKind::Mirror { .. } => 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RepeatSpec {
     pub kind: RepeatKind,
     pub source: Vec<Arc<Node>>,
+}
+
+/// Most instances a Repeat makes in all, those of the Repeats nested in its source included: as
+/// many as one 500 × 500 grid, the budget [`PatternDef::offsets_covering`] also keeps.
+const MAX_REPEAT_INSTANCES: usize = 250_000;
+
+/// Most nodes and anchors a Repeat copies in all, those of the Repeats nested in its source and
+/// of the opacity masks in it included: each instance copies the whole source, so a large source
+/// keeps fewer instances than [`MAX_REPEAT_INSTANCES`] allows (a 500 × 500 grid of a shape of up
+/// to 39 anchors keeps them all).
+const MAX_REPEAT_COPIES: usize = 10_000_000;
+
+/// What the Repeats in some art make in all ([`NestedCount::nodes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cost {
+    /// Instances the Repeats make (0 when there are none).
+    instances: usize,
+    /// Nodes and path anchors drawn, each Repeat's source counted once per instance it keeps.
+    copies: usize,
+}
+
+impl Cost {
+    fn plus(self, o: Cost) -> Cost {
+        Cost { instances: self.instances.saturating_add(o.instances), copies: self.copies.saturating_add(o.copies) }
+    }
+}
+
+/// Counts the instances Repeats make, and the nodes they copy, in all, following symbol instances into their symbol's art
+/// in `doc`: each symbol's art is counted once, and a missing symbol, or an instance of a symbol
+/// inside its own art, counts as none.
+///
+/// Limitation: symbols that show each other (A's art holds an instance of B and B's holds one of
+/// A) are counted along the first path that reaches them. While A is counted, the instance of A
+/// in B's art counts as none, and B keeps that count; had B been counted first, A's count would
+/// include B's Repeats and B's would not. So within one count, what such symbols add can depend on
+/// which of them came first. A symbol whose art reaches no such loop always counts the same.
+struct NestedCount<'a> {
+    doc: Option<&'a Document>,
+    /// The counts made so far, by symbol name (`None` while that symbol's art is being counted).
+    symbols: RefCell<HashMap<String, Option<usize>>>,
+}
+
+impl<'a> NestedCount<'a> {
+    fn new(doc: Option<&'a Document>) -> Self {
+        Self { doc, symbols: RefCell::default() }
+    }
+
+    /// Instances the Repeats in the art of symbol `name` make in all.
+    fn symbol(&self, name: &str) -> usize {
+        if let Some(known) = self.symbols.borrow().get(name) {
+            return known.unwrap_or(0);
+        }
+        let Some(sym) = self.doc.and_then(|d| d.symbols.iter().find(|s| s.name == name)) else { return 0 };
+        self.symbols.borrow_mut().insert(name.to_owned(), None);
+        let n = self.nodes(std::slice::from_ref(&sym.art)).instances;
+        self.symbols.borrow_mut().insert(name.to_owned(), Some(n));
+        n
+    }
+
+    /// What the Repeats in `nodes` make in all, in the art of their enabled opacity masks too
+    /// (drawn again with each copy of the object they mask).
+    fn nodes(&self, nodes: &[Arc<Node>]) -> Cost {
+        let mut sum = Cost::default();
+        for n in nodes {
+            let own = match (&n.kind, n.children()) {
+                (NodeKind::Repeat(r), _) => r.in_all(self),
+                (NodeKind::SymbolInstance { symbol, .. }, _) => Cost { instances: self.symbol(symbol), copies: 1 },
+                (NodeKind::Path { path, .. }, _) => Cost { instances: 0, copies: path.anchor_count().saturating_add(1) },
+                // A ruler guide draws nothing, so a repeat makes no copies of it.
+                (NodeKind::RulerGuide { .. }, _) => Cost::default(),
+                (_, Some(c)) => self.nodes(c).plus(Cost { instances: 0, copies: 1 }),
+                _ => Cost { instances: 0, copies: 1 },
+            };
+            sum = sum.plus(own);
+            if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+                sum = sum.plus(self.nodes(std::slice::from_ref(&m.art)));
+            }
+        }
+        sum
+    }
 }
 
 /// Reflection across the line through `c` with direction angle `deg`.
@@ -535,12 +730,41 @@ impl RepeatSpec {
     pub fn source_bounds(&self) -> Option<Rect> {
         crate::live::nodes_bounds(&self.source)
     }
-    pub fn transforms(&self) -> Vec<Affine> {
-        repeat_transforms(&self.kind, self.source_bounds())
+    /// Where the instances go, counting toward the budget the Repeats in the art of the symbols
+    /// of `doc` that instances in the source show (none without a document).
+    pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
+        self.transforms_from(doc, self.source_bounds())
     }
-    /// Evaluated instances: one group of the (transformed) source per instance (ids 0).
-    pub fn expand(&self) -> Vec<Node> {
-        self.transforms()
+    /// [`Self::transforms`] with the source's bounds (as [`Self::source_bounds`] measures them)
+    /// already at hand: measuring them again, at every level of nested Repeats, doubles the work.
+    fn transforms_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<Affine> {
+        let mut v = repeat_transforms(&self.kind, bounds);
+        // Each instance draws the Repeats in the source again, so nested ones multiply (a 500 × 500
+        // grid of one is 62.5 billion instances): keep the first that fit the budget.
+        v.truncate(self.kept(NestedCount::new(doc).nodes(&self.source)));
+        v
+    }
+    /// How many of its instances this Repeat keeps when its source costs `nested`: as many as fit
+    /// in [`MAX_REPEAT_INSTANCES`] and [`MAX_REPEAT_COPIES`], at least one.
+    fn kept(&self, nested: Cost) -> usize {
+        self.kind.count().min(MAX_REPEAT_INSTANCES / nested.instances.max(1)).min(MAX_REPEAT_COPIES / nested.copies.max(1)).max(1)
+    }
+    /// How many instances this Repeat draws ([`Self::transforms`] for `doc`): as many as its
+    /// options make, fewer when the Repeats in its source would take it past
+    /// [`MAX_REPEAT_INSTANCES`], or the copies of its source past [`MAX_REPEAT_COPIES`].
+    pub fn instances(&self, doc: Option<&Document>) -> usize {
+        self.kept(NestedCount::new(doc).nodes(&self.source))
+    }
+    /// Instances made and nodes copied in all, those of the Repeats nested in the source included.
+    fn in_all(&self, count: &NestedCount) -> Cost {
+        let nested = count.nodes(&self.source);
+        let kept = self.kept(nested);
+        Cost { instances: kept.saturating_mul(nested.instances.max(1)), copies: kept.saturating_mul(nested.copies).saturating_add(1) }
+    }
+    /// Evaluated instances: one group of the (transformed) source per instance (ids 0), as many
+    /// as [`Self::transforms`] keeps for `doc`.
+    pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
+        self.transforms(doc)
             .into_iter()
             .map(|m| {
                 let children = self
@@ -557,14 +781,16 @@ impl RepeatSpec {
             })
             .collect()
     }
-    /// Geometric bounds of all instances.
-    pub fn bounds(&self) -> Option<Rect> {
-        self.copies_bounds(self.source_bounds()?)
+    /// Geometric bounds of all instances ([`Self::transforms`] for `doc`).
+    pub fn bounds(&self, doc: Option<&Document>) -> Option<Rect> {
+        self.copies_bounds(self.source_bounds()?, doc)
     }
     /// The bounds of all instances of a source measuring `source`, each placed by its transform
-    /// ([`Self::transforms`]).
-    pub(crate) fn copies_bounds(&self, source: Rect) -> Option<Rect> {
-        self.transforms().into_iter().fold(None, |acc, m| vectorz_geom::union_opt(acc, Some(m.transform_rect_bbox(source))))
+    /// ([`Self::transforms`] for `doc`).
+    pub(crate) fn copies_bounds(&self, source: Rect, doc: Option<&Document>) -> Option<Rect> {
+        // Without a document the source's bounds are the ones `source` is: not measured twice.
+        let transforms = if doc.is_none() { self.transforms_from(None, Some(source)) } else { self.transforms(doc) };
+        transforms.into_iter().fold(None, |acc, m| craft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))))
     }
     /// Apply a document transform (source + arrangement parameters).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
@@ -620,7 +846,7 @@ pub fn is_repeat(n: &Node) -> bool {
 mod tests {
     use super::*;
     use crate::Appearance;
-    use vectorz_geom::shapes;
+    use craft_geom::shapes;
 
     fn sq(x: f64, y: f64, s: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(x, y, x + s, y + s)), Appearance::default()))
@@ -701,6 +927,20 @@ mod tests {
     }
 
     #[test]
+    fn preview_paint_order_respects_overlap() {
+        let mut def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        def.copies = 3;
+        assert!(close(*def.preview_offsets_in_paint_order().last().unwrap(), Vec2::new(-10.0, -10.0)));
+        let mut d2 = def.clone();
+        d2.overlap = Overlap { right_in_front: true, bottom_in_front: true };
+        assert!(close(*d2.preview_offsets_in_paint_order().last().unwrap(), Vec2::new(10.0, 10.0)));
+        assert_eq!(def.preview_offsets_in_paint_order().len(), 9);
+        let (before, after) = def.preview_offsets_dimmed_sides();
+        assert_eq!(before.len() + after.len(), 8);
+        assert!(before.iter().all(|o| *o != Vec2::ZERO) && after.iter().all(|o| *o != Vec2::ZERO));
+    }
+
+    #[test]
     fn covering_offsets_and_overlap_order() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
         let offs = def.offsets_covering(Rect::new(0.0, 0.0, 30.0, 20.0));
@@ -711,6 +951,140 @@ mod tests {
         let mut d2 = def.clone();
         d2.overlap = Overlap { right_in_front: true, bottom_in_front: true };
         assert!(close(*d2.offsets_covering(Rect::new(0.0, 0.0, 30.0, 20.0)).last().unwrap(), Vec2::new(20.0, 10.0)));
+    }
+
+    /// Art far from its tile is placed only where it touches the region: the positions between
+    /// the tile and the art don't count.
+    #[test]
+    fn art_far_from_its_tile_covers_only_where_it_touches() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        let region = Rect::new(0.0, 0.0, 30.0, 20.0);
+        let (near, far) = (near.offsets_covering(region), far.offsets_covering(region));
+        assert!(!far.is_empty() && far.len() <= 2 * near.len(), "{} vs {}", far.len(), near.len());
+    }
+
+    /// The 250,000-position budget is shared by the art's box and the tile's: a region each box
+    /// alone could count, but not both, gives none.
+    #[test]
+    fn far_art_and_its_tile_share_one_position_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        // Far enough that the two boxes' index ranges don't overlap.
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-10000.0, -10000.0, 10.0)]) };
+        // 160,801 positions for each box, 321,602 for both.
+        let big = Rect::new(0.0, 0.0, 3950.0, 3950.0);
+        assert!(!near.offsets_covering(big).is_empty());
+        assert!(far.offsets_covering(big).is_empty());
+        assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3000.0, 3000.0)).is_empty());
+    }
+
+    /// Positions in both boxes' ranges count once: art whose range overlaps the tile's is placed
+    /// where the union of the two ranges fits under the budget, though the ranges add up to more.
+    #[test]
+    fn positions_both_far_boxes_reach_count_once_in_the_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        // 160,801 positions for each box, 231,001 for both together.
+        assert_eq!(far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).len(), 225_025);
+    }
+
+    /// The cap bounds the positions the walk visits, both ends of each range included: a region
+    /// whose ranges hold exactly 250,000 positions is placed, one whose ranges hold 250,001 isn't.
+    #[test]
+    fn the_position_cap_counts_every_position_the_walk_visits() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let count = |r: Rect| def.covering_ranges(r).map(|(_, v)| v.iter().map(|r| (r.1 - r.0 + 1) * (r.3 - r.2 + 1)).sum::<i64>());
+        // 500 x 500 positions.
+        let full = Rect::new(0.0, 0.0, 4940.0, 4940.0);
+        assert_eq!(count(full), Some(250_000));
+        assert!(!def.offsets_covering(full).is_empty());
+        // 53 x 4,716 = 249,948 positions; one row more is 53 x 4,717 = 250,001.
+        assert_eq!(count(Rect::new(0.0, 0.0, 470.0, 47_100.0)), Some(249_948));
+        assert!(def.offsets_covering(Rect::new(0.0, 0.0, 470.0, 47_110.0)).is_empty());
+    }
+
+    /// A region far too large to count for either box gives none, though the two boxes' counts
+    /// and the positions they share are all too large to hold. Checked on the ranges, not by
+    /// walking them, so a regression fails instead of running out of memory.
+    #[test]
+    fn far_art_in_a_region_too_large_for_either_box_has_no_offsets() {
+        let far = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        assert!(far.covering_ranges(Rect::new(0.0, 0.0, 1e12, 1e12)).is_none());
+    }
+
+    /// Where the art's box and the tile's both reach the region, each instance comes once, in
+    /// paint order.
+    #[test]
+    fn far_art_instances_come_once_in_paint_order() {
+        let base = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let region = Rect::new(0.0, 0.0, 2000.0, 20.0);
+        // Art in the tile's rows, and art 3 rows up, so some rows are in only one box's range.
+        // The tile reaches the region from (0, 0), the art up to `last`.
+        let cases = [(-1000.0, 0.0, Vec2::new(2990.0, 10.0)), (-1000.0, -30.0, Vec2::new(2990.0, 40.0))];
+        for ((x, y, last), (right, down)) in
+            cases.into_iter().flat_map(|c| [(false, false), (true, false), (false, true), (true, true)].map(|o| (c, o)))
+        {
+            let far = PatternDef {
+                tile: base.tile,
+                overlap: Overlap { right_in_front: right, bottom_in_front: down },
+                ..PatternDef::new("far", vec![sq(x, y, 10.0)])
+            };
+            let offs = far.offsets_covering(region);
+            assert!(offs.contains(&Vec2::ZERO) && offs.contains(&last), "{y}");
+            for p in offs.windows(2) {
+                let row = if down { p[0].y.total_cmp(&p[1].y) } else { p[1].y.total_cmp(&p[0].y) };
+                let col = if right { p[0].x.total_cmp(&p[1].x) } else { p[1].x.total_cmp(&p[0].x) };
+                assert_eq!(row.then(col), std::cmp::Ordering::Less, "{y} {right} {down}: {:?}", p);
+            }
+        }
+    }
+
+    /// A symbol instance is measured without its symbol's art: where its tile reaches the region,
+    /// the instance is counted though its measured box doesn't.
+    #[test]
+    fn a_symbol_instance_in_the_tile_is_counted_where_its_tile_reaches() {
+        let inst = Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() }));
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![inst]) };
+        assert!(def.offsets_covering(Rect::new(50.0, 50.0, 60.0, 60.0)).contains(&Vec2::ZERO));
+    }
+
+    /// An effect paints past the art's box (which leaves effects out): where the tile reaches the
+    /// region, the instance is placed there.
+    #[test]
+    fn art_whose_shadow_paints_in_the_tile_is_placed_where_the_tile_reaches() {
+        let mut dot = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        dot.appearance.effects.push(crate::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 50, "y": 0, "blur": 0}),
+            visible: true,
+        });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(dot)]) };
+        assert_eq!(def.instances_in(Affine::IDENTITY, Rect::new(52.0, 2.0, 58.0, 8.0)).len(), 1);
+    }
+
+    /// Art crossing the tile's edge whose drop shadow paints outside both the art's box and the
+    /// tile: the copy whose shadow reaches the region is placed, as the box round art and tile
+    /// places it.
+    #[test]
+    fn a_shadow_of_art_crossing_the_tile_edge_is_placed_where_it_paints() {
+        let mut dot = Node::path(NodeId(1), shapes::rectangle(Rect::new(90.0, 40.0, 110.0, 50.0)), Appearance::default());
+        dot.appearance.effects.push(crate::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 7, "y": 7, "blur": 0}),
+            visible: true,
+        });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(dot)]) };
+        // The copy one tile left paints its shadow at (-3, 47)-(17, 57).
+        assert!(def.offsets_covering(Rect::new(0.0, 52.0, 300.0, 300.0)).contains(&Vec2::new(-100.0, 0.0)));
+    }
+
+    /// A symbol instance on the tile's edge, measured without its symbol as a small square: the
+    /// copy one tile left, whose symbol may paint in the region, is placed.
+    #[test]
+    fn a_symbol_instance_on_the_tile_edge_is_placed_where_its_symbol_may_paint() {
+        let inst = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((100.0, 50.0)) });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(inst)]) };
+        assert!(def.offsets_covering(Rect::new(0.0, 65.0, 300.0, 300.0)).contains(&Vec2::new(-100.0, 0.0)));
     }
 
     #[test]
@@ -774,11 +1148,11 @@ mod tests {
         let r = RepeatSpec::radial(vec![sq(-5.0, -105.0, 10.0)], 4, Some(100.0));
         let RepeatKind::Radial { center, .. } = r.kind else { panic!() };
         assert!((center - Point::new(0.0, -0.0)).hypot() < 1e-9, "{center:?}");
-        let cs: Vec<Point> = r.transforms().iter().map(|m| *m * Point::new(0.0, -100.0)).collect();
+        let cs: Vec<Point> = r.transforms(None).iter().map(|m| *m * Point::new(0.0, -100.0)).collect();
         assert!((cs[0] - Point::new(0.0, -100.0)).hypot() < 1e-9);
         assert!((cs[1] - Point::new(100.0, 0.0)).hypot() < 1e-9, "{cs:?}");
         assert!((cs[2] - Point::new(0.0, 100.0)).hypot() < 1e-9);
-        assert_eq!(r.expand().len(), 4);
+        assert_eq!(r.expand(None).len(), 4);
     }
 
     #[test]
@@ -787,18 +1161,18 @@ mod tests {
         if let RepeatKind::Radial { radius, .. } = &mut r.kind {
             *radius = 50.0;
         }
-        let m = r.transforms()[0];
+        let m = r.transforms(None)[0];
         assert!((m * Point::new(0.0, -100.0) - Point::new(0.0, -50.0)).hypot() < 1e-9);
     }
 
     #[test]
     fn grid_repeat_transforms() {
         let g = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 5.0, 2.0);
-        let t = g.transforms();
+        let t = g.transforms(None);
         assert_eq!(t.len(), 9);
         assert!((t[1] * Point::ZERO - Point::new(15.0, 0.0)).hypot() < 1e-9);
         assert!((t[3] * Point::ZERO - Point::new(0.0, 12.0)).hypot() < 1e-9);
-        assert_eq!(g.bounds(), Some(Rect::new(0.0, 0.0, 40.0, 34.0)));
+        assert_eq!(g.bounds(None), Some(Rect::new(0.0, 0.0, 40.0, 34.0)));
     }
 
     #[test]
@@ -807,7 +1181,7 @@ mod tests {
         if let RepeatKind::Grid { flip_cols, .. } = &mut g.kind {
             *flip_cols = true;
         }
-        let t = g.transforms();
+        let t = g.transforms(None);
         // Column 1 is mirrored about the source centre, then moved one tile right.
         assert!((t[1] * Point::new(0.0, 0.0) - Point::new(20.0, 0.0)).hypot() < 1e-9);
     }
@@ -815,10 +1189,10 @@ mod tests {
     #[test]
     fn mirror_transforms() {
         let m = RepeatSpec::mirror(vec![sq(0.0, 0.0, 10.0)], 90.0, 5.0);
-        let t = m.transforms();
+        let t = m.transforms(None);
         assert_eq!(t.len(), 2);
         assert!((t[1] * Point::new(0.0, 3.0) - Point::new(30.0, 3.0)).hypot() < 1e-9);
-        let b = m.bounds().unwrap();
+        let b = m.bounds(None).unwrap();
         assert!((b.x1 - 30.0).abs() < 1e-9 && b.x0.abs() < 1e-9 && (b.y1 - 10.0).abs() < 1e-9, "{b:?}");
         // Horizontal axis.
         let h = reflect_about(Point::new(0.0, 10.0), 0.0);
@@ -828,14 +1202,79 @@ mod tests {
     #[test]
     fn repeat_transform_moves_arrangement() {
         let mut r = RepeatSpec::radial(vec![sq(-5.0, -105.0, 10.0)], 4, Some(100.0));
-        let before = r.bounds().unwrap();
+        let before = r.bounds(None).unwrap();
         r.transform(Affine::translate((50.0, 0.0)), false);
-        let after = r.bounds().unwrap();
+        let after = r.bounds(None).unwrap();
         assert!((after.x0 - before.x0 - 50.0).abs() < 1e-9);
         let mut m = RepeatSpec::mirror(vec![sq(0.0, 0.0, 10.0)], 90.0, 5.0);
         m.transform(Affine::rotate(std::f64::consts::FRAC_PI_2), false);
         let RepeatKind::Mirror { angle, .. } = m.kind else { panic!() };
         assert!((angle.rem_euclid(180.0) - 0.0).abs() < 1e-9 || (angle.rem_euclid(180.0) - 180.0).abs() < 1e-9, "{angle}");
+    }
+
+    #[test]
+    fn nested_repeats_share_one_instance_budget() {
+        // Instances made in all, counted from the transforms without drawing any.
+        fn made(r: &RepeatSpec) -> usize {
+            let each: usize = r.source.iter().map(|s| if let NodeKind::Repeat(n) = &s.kind { made(n) } else { 1 }).sum();
+            r.transforms(None).len().saturating_mul(each)
+        }
+        let grid = |source: Arc<Node>| {
+            let mut g = RepeatSpec::grid(vec![source], 0.0, 0.0);
+            if let RepeatKind::Grid { rows, cols, .. } = &mut g.kind {
+                *rows = 500;
+                *cols = 500;
+            }
+            g
+        };
+        let repeat = |r: RepeatSpec| Arc::new(Node::new(NodeId(2), NodeKind::Repeat(r)));
+        // One grid keeps all its instances.
+        let inner = grid(sq(0.0, 0.0, 1.0));
+        assert_eq!(made(&inner), 250_000);
+        // A 500 × 500 grid of it made 62.5 billion.
+        let outer = grid(repeat(inner.clone()));
+        assert!(made(&outer) <= 250_000, "{} instances", made(&outer));
+        assert_eq!(outer.expand(None).len(), outer.transforms(None).len());
+        assert!(made(&RepeatSpec::mirror(vec![repeat(inner)], 90.0, 5.0)) <= 250_000);
+        // Small nests are left as they are.
+        let small = RepeatSpec::mirror(vec![repeat(RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 1.0, 1.0))], 90.0, 5.0);
+        assert_eq!(made(&small), 18);
+    }
+
+    #[test]
+    fn repeats_in_opacity_masks_share_the_instance_budget() {
+        let grid = |source: Arc<Node>| {
+            let mut g = RepeatSpec::grid(vec![source], 0.0, 0.0);
+            if let RepeatKind::Grid { rows, cols, .. } = &mut g.kind {
+                *rows = 500;
+                *cols = 500;
+            }
+            g
+        };
+        // A shape masked by a 500 × 500 grid draws the grid again for each copy.
+        let inner = Node::new(NodeId(3), NodeKind::Repeat(grid(sq(0.0, 0.0, 1.0))));
+        let mut masked = (*sq(0.0, 0.0, 1.0)).clone();
+        masked.extras_mut().mask = Some(Box::new(crate::node::OpacityMask::new(inner, true)));
+        let outer = grid(Arc::new(masked.clone()));
+        assert_eq!(outer.transforms(None).len(), 1);
+        // A disabled mask is not drawn, so it costs nothing.
+        if let Some(m) = &mut masked.extras_mut().mask {
+            m.disabled = true;
+        }
+        assert_eq!(grid(Arc::new(masked)).transforms(None).len(), 250_000);
+    }
+
+    #[test]
+    fn a_large_source_keeps_fewer_copies() {
+        let mut g = RepeatSpec::grid((0..1000).map(|i| sq(i as f64, 0.0, 1.0)).collect(), 0.0, 0.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut g.kind {
+            *rows = 500;
+            *cols = 500;
+        }
+        // Each copy is 1000 paths of 4 anchors: far fewer than 250 000 of them fit.
+        let kept = g.transforms(None).len();
+        assert!(kept.saturating_mul(5000) <= MAX_REPEAT_COPIES, "{kept} copies kept");
+        assert!(kept > 1);
     }
 
     #[test]
