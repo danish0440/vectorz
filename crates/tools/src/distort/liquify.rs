@@ -5,7 +5,8 @@
 //! pointer sample so far (and its pen pressure while Use Pressure Pen is on), so the result is a
 //! pure function of the parameters (replay reproduces it exactly). Holding the brush still with
 //! Twirl, Pucker or Bloat repeats the last sample every [`HOLD_EVERY`] seconds of [`Tool::tick`]
-//! time: one more dab there each time.
+//! time: one more dab there each time. Escape during a stroke cancels it, and Escape during an
+//! Alt-drag that sizes the brush puts the brush size back.
 //!
 //! The kernel resamples the stroke into dabs spaced a fraction of the brush apart ([`Dabber`]:
 //! more samples only add dabs, so a growing stroke can be applied as it grows). For each dab it
@@ -14,12 +15,13 @@
 //! displacement field weighted by a smooth falloff `(1 − r²)²` inside the (elliptical, rotated)
 //! brush. Noise for Scallop/Crystallize/Wrinkle is a hash of the dab and anchor indices.
 
+use craft_geom::kurbo::ParamCurveArclen;
+use craft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorz_geom::kurbo::ParamCurveArclen;
-use vectorz_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec2};
+use vectorz_doc::NodeId;
 
 use super::ellipse_path;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiquifyKind {
@@ -372,8 +374,9 @@ fn noise(a: u64, b: u64, c: u64) -> f64 {
 const MAX_ANCHORS: usize = 20_000;
 
 /// Split the segments of `sp` that the brush at `c` touches until they are at most `spacing` long.
-/// Straight segments become curves first so the deformation stays smooth.
-fn subdivide(sp: &mut SubPath, prm: &LiquifyParams, c: Point, spacing: f64) {
+/// Straight segments become curves first so the deformation stays smooth. `from` has an entry for
+/// each anchor of `sp`, and gets `None` for each one added.
+fn subdivide(sp: &mut SubPath, from: &mut Vec<Option<usize>>, prm: &LiquifyParams, c: Point, spacing: f64) {
     let bb = prm.brush_bounds(c);
     let mut seg = 0;
     while seg < sp.segment_count() {
@@ -381,14 +384,15 @@ fn subdivide(sp: &mut SubPath, prm: &LiquifyParams, c: Point, spacing: f64) {
             return;
         }
         let cub = sp.segment(seg);
-        let sb = vectorz_geom::kurbo::ParamCurveExtrema::bounding_box(&cub);
+        let sb = craft_geom::kurbo::ParamCurveExtrema::bounding_box(&cub);
         let touched = sb.intersect(bb).area() > 0.0 || (sb.width() == 0.0 || sb.height() == 0.0) && sb.inflate(1e-6, 1e-6).intersect(bb).area() > 0.0;
-        if !touched || !(0..=8).any(|i| prm.falloff(c, vectorz_geom::kurbo::ParamCurve::eval(&cub, i as f64 / 8.0)) > 0.0) {
+        if !touched || !(0..=8).any(|i| prm.falloff(c, craft_geom::kurbo::ParamCurve::eval(&cub, i as f64 / 8.0)) > 0.0) {
             seg += 1;
             continue;
         }
         let len = cub.arclen(1e-3);
-        let k = (len / spacing).ceil() as usize;
+        // (No more pieces than the anchors left under the ceiling.)
+        let k = ((len / spacing).ceil() as usize).min(MAX_ANCHORS.saturating_sub(sp.anchors.len()) + 1);
         if k <= 1 {
             seg += 1;
             continue;
@@ -405,6 +409,7 @@ fn subdivide(sp: &mut SubPath, prm: &LiquifyParams, c: Point, spacing: f64) {
         for j in 0..k - 1 {
             let t = 1.0 / (k - j) as f64;
             cur = sp.insert_anchor(cur, t);
+            from.insert(cur.min(from.len()), None);
         }
         seg = cur + 1;
     }
@@ -501,36 +506,73 @@ fn dist_seg(p: Point, a: Point, b: Point) -> f64 {
     p.distance(a + ab * t)
 }
 
-/// Remove anchors lying flat between their neighbours (all control points within `tol` of the chord).
-fn simplify(sp: &mut SubPath, tol: f64, region: Rect) {
+#[cfg(test)]
+thread_local! {
+    /// The points [`simplify`] has measured against a chord on this thread.
+    static FLAT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The anchors [`simplify`] has moved on this thread: each anchor copied into the result, or
+    /// shifted to close the gap a removed one leaves, counts as one.
+    static ANCHOR_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Remove anchors lying flat between their neighbours (all control points within `tol` of the
+/// chord), and the entries `from` has for them (one for each anchor of `sp`).
+fn simplify(sp: &mut SubPath, from: &mut Vec<Option<usize>>, tol: f64, region: Rect) {
     if tol <= 0.0 {
         return;
     }
+    let min = if sp.closed { 4 } else { 3 };
+    let src = std::mem::take(&mut sp.anchors);
+    let n = src.len();
+    // Compacted into `out`, each anchor moved once: removing them from the middle one by one
+    // shifts the rest every time.
+    let mut out: Vec<Anchor> = Vec::with_capacity(n);
+    let mut src = src.into_iter().peekable();
+    out.extend(src.next());
+    let mut origins = std::mem::take(from).into_iter();
+    from.extend(origins.next());
+    #[cfg(test)]
+    ANCHOR_MOVES.with(|m| m.set(m.get() + out.len()));
+    let last = if sp.closed { n } else { n.saturating_sub(1) };
     let mut i = 1;
-    loop {
-        let n = sp.anchors.len();
-        let min = if sp.closed { 4 } else { 3 };
-        if n < min {
-            return;
-        }
-        let last = if sp.closed { n } else { n - 1 };
-        if i >= last {
-            return;
-        }
-        let (pa, k, pb) = (sp.anchors[i - 1], sp.anchors[i], sp.anchors[(i + 1) % n]);
-        let flat = region.contains(k.p)
-            && [k.p, k.h_in, k.h_out, pa.h_out, pb.h_in].iter().all(|q| dist_seg(*q, pa.p, pb.p) <= tol)
+    while let Some(k) = src.next() {
+        // Anchors left if `k` stays: those kept, `k`, and those not yet looked at.
+        let left = out.len() + 1 + src.len();
+        let Some(&pa) = out.last() else { break };
+        let pb = match src.peek() {
+            Some(pb) => *pb,
+            None => out[0],
+        };
+        let flat = i < last
+            && left >= min
+            && region.contains(k.p)
+            && [k.p, k.h_in, k.h_out, pa.h_out, pb.h_in].iter().all(|q| {
+                #[cfg(test)]
+                FLAT_CHECKS.with(|n| n.set(n.get() + 1));
+                dist_seg(*q, pa.p, pb.p) <= tol
+            })
             && (k.p - pa.p).dot(pb.p - k.p) > 0.0;
-        if flat {
-            let lab = pa.p.distance(pb.p);
-            let (lak, lkb) = (pa.p.distance(k.p).max(1e-9), k.p.distance(pb.p).max(1e-9));
-            sp.anchors[i - 1].h_out = pa.p + (pa.h_out - pa.p) * (lab / lak);
-            sp.anchors[(i + 1) % n].h_in = pb.p + (pb.h_in - pb.p) * (lab / lkb);
-            sp.anchors.remove(i);
-        } else {
-            i += 1;
+        i += 1;
+        let origin = origins.next();
+        if !flat {
+            #[cfg(test)]
+            ANCHOR_MOVES.with(|m| m.set(m.get() + 1));
+            out.push(k);
+            from.extend(origin);
+            continue;
+        }
+        let lab = pa.p.distance(pb.p);
+        let (lak, lkb) = (pa.p.distance(k.p).max(1e-9), k.p.distance(pb.p).max(1e-9));
+        if let Some(a) = out.last_mut() {
+            a.h_out = pa.p + (pa.h_out - pa.p) * (lab / lak);
+        }
+        let h_in = pb.p + (pb.h_in - pb.p) * (lab / lkb);
+        match src.peek_mut() {
+            Some(b) => b.h_in = h_in,
+            None => out[0].h_in = h_in,
         }
     }
+    sp.anchors = out.into();
 }
 
 /// Apply a liquify stroke (its dabs, at the brush's intensity) to `path`. `salt` decorrelates
@@ -541,7 +583,7 @@ pub fn apply_stroke(path: &mut PathData, dab_pts: &[Point], prm: &LiquifyParams,
     ps.advance(&dabs, prm);
     match ps.finish(&dabs, None, prm) {
         Some(done) => {
-            *path = done;
+            *path = done.path;
             true
         }
         None => {
@@ -556,16 +598,20 @@ fn touches(sp: &SubPath, bb: Rect) -> bool {
     sp_bounds(sp).is_some_and(|spb| spb.intersect(bb).area() > 0.0 || spb.width() == 0.0 || spb.height() == 0.0)
 }
 
+/// Where each anchor of each subpath of a path under a stroke comes from: its index in that subpath
+/// before the stroke, or `None` for one the stroke added.
+type Origins = Vec<Vec<Option<usize>>>;
+
 /// Apply dab `d` (number `di`, after the dab at `prev`) to every subpath of `path` it reaches.
-fn dab_on(path: &mut PathData, di: usize, d: Dab, prev: Point, prm: &LiquifyParams, salt: u64) -> bool {
+fn dab_on(path: &mut PathData, from: &mut Origins, di: usize, d: Dab, prev: Point, prm: &LiquifyParams, salt: u64) -> bool {
     let prm = LiquifyParams { intensity: d.intensity, ..*prm };
     let (bb, spacing) = (prm.brush_bounds(d.c), prm.detail_spacing());
     let mut changed = false;
-    for (si, sp) in path.subpaths.iter_mut().enumerate() {
+    for (si, (sp, from)) in path.subpaths.iter_mut().zip(from).enumerate() {
         if !touches(sp, bb) {
             continue;
         }
-        subdivide(sp, &prm, d.c, spacing);
+        subdivide(sp, from, &prm, d.c, spacing);
         changed |= apply_dab(sp, &prm, d.c, prev, di as u64, hash(salt ^ (si as u64 + 1).wrapping_mul(0x1234_5678_9abc_def1)));
     }
     changed
@@ -576,6 +622,9 @@ fn dab_on(path: &mut PathData, di: usize, d: Dab, prev: Point, prm: &LiquifyPara
 #[derive(Clone, Debug)]
 pub struct PathStroke {
     path: PathData,
+    from: Origins,
+    /// How many anchors each subpath had before the stroke.
+    counts: Vec<usize>,
     /// Decorrelates noise between paths.
     salt: u64,
     /// Dabs applied.
@@ -584,9 +633,20 @@ pub struct PathStroke {
     region: Option<Rect>,
 }
 
+/// What a stroke makes of a path.
+#[derive(Clone, Debug)]
+pub struct Reshaped {
+    pub path: PathData,
+    /// For each anchor of each subpath before the stroke, its index in that subpath after it, or
+    /// `None` for one that Simplify removed.
+    pub to: Vec<Vec<Option<usize>>>,
+}
+
 impl PathStroke {
     pub fn new(path: PathData, salt: u64) -> Self {
-        Self { path, salt, applied: 0, region: None }
+        let counts: Vec<usize> = path.subpaths.iter().map(|sp| sp.anchors.len()).collect();
+        let from = counts.iter().map(|n| (0..*n).map(Some).collect()).collect();
+        Self { path, from, counts, salt, applied: 0, region: None }
     }
 
     /// Apply the stroke's dabs not applied yet.
@@ -594,7 +654,7 @@ impl PathStroke {
         for di in self.applied..dabs.len() {
             let Some(&d) = dabs.get(di) else { break };
             let prev = di.checked_sub(1).and_then(|i| dabs.get(i)).map_or(d.c, |p| p.c);
-            if dab_on(&mut self.path, di, d, prev, prm, self.salt) {
+            if dab_on(&mut self.path, &mut self.from, di, d, prev, prm, self.salt) {
                 let bb = prm.brush_bounds(d.c);
                 self.region = Some(self.region.map_or(bb, |r| r.union(bb)));
             }
@@ -604,26 +664,34 @@ impl PathStroke {
 
     /// The path after the stroke (`dabs`, all applied, then `tail`), simplified; None when
     /// nothing moved.
-    pub fn finish(&self, dabs: &[Dab], tail: Option<Dab>, prm: &LiquifyParams) -> Option<PathData> {
+    pub fn finish(&self, dabs: &[Dab], tail: Option<Dab>, prm: &LiquifyParams) -> Option<Reshaped> {
         let mut region = self.region;
         let mut out = None;
         if let Some(t) = tail.filter(|t| self.path.subpaths.iter().any(|sp| touches(sp, prm.brush_bounds(t.c)))) {
-            let mut p = self.path.clone();
-            if dab_on(&mut p, dabs.len(), t, dabs.last().map_or(t.c, |d| d.c), prm, self.salt) {
+            let (mut p, mut from) = (self.path.clone(), self.from.clone());
+            if dab_on(&mut p, &mut from, dabs.len(), t, dabs.last().map_or(t.c, |d| d.c), prm, self.salt) {
                 let bb = prm.brush_bounds(t.c);
                 region = Some(region.map_or(bb, |r| r.union(bb)));
             }
-            out = Some(p);
+            out = Some((p, from));
         }
         let region = region?;
-        let mut path = out.unwrap_or_else(|| self.path.clone());
+        let (mut path, mut from) = out.unwrap_or_else(|| (self.path.clone(), self.from.clone()));
         let tol = prm.simplify_tolerance();
         if tol > 0.0 {
-            for sp in &mut path.subpaths {
-                simplify(sp, tol, region);
+            for (sp, from) in path.subpaths.iter_mut().zip(&mut from) {
+                simplify(sp, from, tol, region);
             }
         }
-        Some(path)
+        let mut to: Vec<Vec<Option<usize>>> = self.counts.iter().map(|n| vec![None; *n]).collect();
+        for (to, from) in to.iter_mut().zip(&from) {
+            for (now, was) in from.iter().enumerate() {
+                if let Some(slot) = was.and_then(|was| to.get_mut(was)) {
+                    *slot = Some(now);
+                }
+            }
+        }
+        Some(Reshaped { path, to })
     }
 }
 
@@ -666,24 +734,48 @@ pub struct LiquifyTool {
     hover: Option<Point>,
     /// Time held still since the last sample or repeat (seconds).
     held: f64,
+    /// How many samples the last preview of the stroke had.
+    previewed: usize,
 }
 
 impl LiquifyTool {
     pub fn new(id: &str) -> Self {
         let kind = LiquifyKind::parse(id).unwrap_or(LiquifyKind::Warp);
-        Self { params: LiquifyParams::new(kind), show_brush: true, points: vec![], active: false, sizing: None, hover: None, held: 0.0 }
+        Self { params: LiquifyParams::new(kind), show_brush: true, points: vec![], active: false, sizing: None, hover: None, held: 0.0, previewed: 0 }
     }
 
     /// The command + params for the stroke so far (with each sample's pressure while Use Pressure
-    /// Pen is on).
+    /// Pen is on). Only the selected objects inside the isolated object are named; with none of
+    /// them, the command takes its own targets.
     pub fn command(&self, cx: &ToolContext) -> (String, Value) {
         let mut v = self.params.to_json();
         let pressure = self.params.use_pressure;
         v["points"] = Value::Array(self.points.iter().map(|(p, f)| if pressure { json!([p.x, p.y, f]) } else { json!([p.x, p.y]) }).collect());
-        if !cx.selection.is_empty() {
-            v["ids"] = crate::json_ids(&cx.selection.objects);
+        let ids: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| crate::in_isolation(cx.doc, cx.isolation, *id)).collect();
+        if !ids.is_empty() {
+            v["ids"] = crate::json_ids(&ids);
         }
         ("object.liquify".into(), v)
+    }
+
+    /// The preview of the stroke so far, when [`crate::previews_at`] its length.
+    fn preview(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if !crate::previews_at(self.points.len()) {
+            return vec![];
+        }
+        self.previewed = self.points.len();
+        let (c, v) = self.command(cx);
+        vec![Action::Preview(c, v)]
+    }
+
+    /// The preview of the whole stroke, when samples came after the last one shown: what is
+    /// committed is the last preview.
+    fn stale_preview(&mut self, cx: &ToolContext) -> Option<Action> {
+        (self.previewed != self.points.len() && !self.points.is_empty()).then(|| {
+            self.previewed = self.points.len();
+            let (c, v) = self.command(cx);
+            Action::Preview(c, v)
+        })
     }
 
     /// Alt-drag from `s` to `p`: the brush grows or shrinks from its size at the press (its edge
@@ -719,6 +811,7 @@ impl Tool for LiquifyTool {
                 self.points = vec![sample];
                 self.active = true;
                 self.held = 0.0;
+                self.previewed = self.points.len();
                 let (c, v) = self.command(cx);
                 vec![Action::Begin(self.params.kind.label().into()), Action::Preview(c, v)]
             }
@@ -728,13 +821,15 @@ impl Tool for LiquifyTool {
                     self.hover = Some(s.start);
                     return vec![];
                 }
-                if !self.active || self.points.last().is_some_and(|(l, _)| l.distance(p) < cx.tol(2.0)) {
+                if !self.active
+                    || self.points.last().is_some_and(|(l, _)| l.distance(p) < cx.tol(2.0))
+                    || self.points.len() >= crate::MAX_STROKE_SAMPLES
+                {
                     return vec![];
                 }
                 self.points.push(sample);
                 self.held = 0.0;
-                let (c, v) = self.command(cx);
-                vec![Action::Preview(c, v)]
+                self.preview(cx)
             }
             PointerKind::Up => {
                 if self.sizing.take().is_some() {
@@ -744,8 +839,9 @@ impl Tool for LiquifyTool {
                     return vec![];
                 }
                 self.active = false;
+                let out = self.stale_preview(cx).into_iter().chain([Action::Commit]).collect();
                 self.points.clear();
-                vec![Action::Commit]
+                out
             }
             _ => vec![],
         }
@@ -786,13 +882,58 @@ impl Tool for LiquifyTool {
             }
         }
     }
+    /// The options of [`LiquifyParams::from_json`] within its ranges, `diameter` for both sizes,
+    /// `showBrush`, and `tool` naming this tool. A percentage is a fraction up to 1 and a percent
+    /// above it.
+    fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
+        use crate::option_check as c;
+        match key {
+            "tool" if value.as_str() == Some(self.params.kind.id()) => Ok(()),
+            "tool" => Err(format!("`tool` must be `{}`", self.params.kind.id())),
+            "diameter" | "width" | "height" => c::number(key, value, 0.5, 10_000.0),
+            "angle" => c::finite(key, value),
+            "intensity" | "horizontal" | "vertical" => c::number(key, value, 0.0, 100.0),
+            "detail" => c::number(key, value, 1.0, 10.0),
+            "simplify" => c::number(key, value, 0.0, 100.0),
+            "rate" => c::number(key, value, -180.0, 180.0),
+            "complexity" => c::number(key, value, 0.0, 15.0),
+            "showBrush" | "usePressure" | "simplifyOn" | "affectAnchors" | "affectIn" | "affectOut" => c::boolean(key, value),
+            _ => Err(c::unknown(key)),
+        }
+    }
+    /// The tool claims Escape during an Alt-drag that sizes the brush.
+    fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
+        key == ToolKey::Escape && self.sizing.is_some()
+    }
+    /// Escape during a stroke cancels it: the art goes back to how the press found it. During an
+    /// Alt-drag sizing the brush, Escape puts the brush size back.
+    fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
+        if key != ToolKey::Escape {
+            return vec![];
+        }
+        if let Some(s) = self.sizing.take() {
+            (self.params.width, self.params.height) = (s.width, s.height);
+            return vec![];
+        }
+        if !std::mem::take(&mut self.active) {
+            return vec![];
+        }
+        self.points.clear();
+        (self.held, self.previewed) = (0.0, 0);
+        vec![Action::Cancel]
+    }
     fn busy(&self) -> bool {
         self.active
     }
-    fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.hover = None;
         self.sizing = None;
-        if std::mem::take(&mut self.active) { vec![Action::Commit] } else { vec![] }
+        if !std::mem::take(&mut self.active) {
+            return vec![];
+        }
+        let out = self.stale_preview(cx).into_iter().chain([Action::Commit]).collect();
+        self.points.clear();
+        out
     }
     /// Held still: every [`HOLD_EVERY`] the last sample repeats (one more dab there).
     fn tick(&mut self, cx: &ToolContext, dt: f64) -> Vec<Action> {
@@ -808,9 +949,13 @@ impl Tool for LiquifyTool {
         }
         self.held = self.held.clamp(0.0, HOLD_EVERY);
         let Some(&last) = self.points.last().filter(|_| n > 0) else { return vec![] };
-        self.points.extend(std::iter::repeat_n(last, n as usize));
-        let (c, v) = self.command(cx);
-        vec![Action::Preview(c, v)]
+        let room = crate::MAX_STROKE_SAMPLES.saturating_sub(self.points.len());
+        // A full stroke takes no sample: the preview it already has stands.
+        if room == 0 {
+            return vec![];
+        }
+        self.points.extend(std::iter::repeat_n(last, (n as usize).min(room)));
+        self.preview(cx)
     }
     fn wants_ticks(&self) -> bool {
         self.active && self.params.kind.holds()
@@ -820,7 +965,7 @@ impl Tool for LiquifyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorz_geom::shapes;
+    use craft_geom::shapes;
 
     fn square() -> PathData {
         shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0))
@@ -828,6 +973,30 @@ mod tests {
 
     fn prm(kind: LiquifyKind) -> LiquifyParams {
         LiquifyParams { intensity: 1.0, ..LiquifyParams::new(kind) }
+    }
+
+    #[test]
+    fn simplify_drops_flat_anchors_and_keeps_the_ends() {
+        let pts: Vec<Point> = (0..20_000).map(|i| Point::new(i as f64, 0.0)).collect();
+        let mut open = SubPath::polyline(&pts, false);
+        FLAT_CHECKS.with(|n| n.set(0));
+        ANCHOR_MOVES.with(|m| m.set(0));
+        let mut from: Vec<Option<usize>> = (0..pts.len()).map(Some).collect();
+        simplify(&mut open, &mut from, 0.5, Rect::new(-1.0, -1.0, 1e6, 1.0));
+        assert_eq!(from, [Some(0), Some(19_999)]);
+        // Each anchor is measured once against the chord between its kept neighbors (its point,
+        // its handles and theirs), and moved at most once.
+        let (checks, moves) = (FLAT_CHECKS.with(|n| n.get()), ANCHOR_MOVES.with(|m| m.get()));
+        assert!(checks <= 5 * pts.len(), "{checks} checks for {} anchors", pts.len());
+        assert!(moves <= pts.len(), "{moves} moves for {} anchors", pts.len());
+        assert_eq!(open.anchors.iter().map(|a| a.p).collect::<Vec<_>>(), [pts[0], pts[19_999]]);
+        // A closed square with a flat midpoint on each side keeps its four corners.
+        let ring = [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 5.0), (10.0, 10.0), (5.0, 10.0), (0.0, 10.0), (0.0, 5.0)];
+        let mut closed = SubPath::polyline(&ring.map(|(x, y)| Point::new(x, y)), true);
+        let mut from: Vec<Option<usize>> = (0..ring.len()).map(Some).collect();
+        simplify(&mut closed, &mut from, 0.5, Rect::new(-1.0, -1.0, 11.0, 11.0));
+        assert_eq!(from, [Some(0), Some(2), Some(4), Some(6)]);
+        assert_eq!(closed.anchors.iter().map(|a| (a.p.x, a.p.y)).collect::<Vec<_>>(), [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
     }
 
     #[test]
@@ -923,5 +1092,42 @@ mod tests {
         assert_eq!(p, q);
         let r = LiquifyParams::from_json(&json!({"tool": "warp", "diameter": 40, "intensity": 80})).unwrap();
         assert_eq!((r.width, r.height, r.intensity), (40.0, 40.0, 0.8));
+    }
+
+    #[test]
+    fn escape_cancels_a_stroke_or_a_brush_size_drag() {
+        use crate::testutil::{cx, doc_with_rect, paint};
+        let (d, id) = doc_with_rect();
+        let s = vectorz_doc::Selection { objects: vec![id], ..Default::default() };
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let alt = Mods { alt: true, ..Default::default() };
+        let ev = |kind, x, y, mods| PointerEvent::new(kind, x, y).with_mods(mods);
+        for tool in ["warp", "twirl"] {
+            let mut t = LiquifyTool::new(tool);
+            assert!(t.key(&c, ToolKey::Escape, Mods::default()).is_empty(), "{tool}: no stroke, Escape is the shortcut's");
+            assert!(!t.claims_key(&c, ToolKey::Escape), "{tool}");
+            assert!(matches!(t.pointer(&c, &ev(PointerKind::Down, 190.0, 150.0, Mods::default()))[0], Action::Begin(_)), "{tool}");
+            t.pointer(&c, &ev(PointerKind::Drag, 220.0, 150.0, Mods::default()));
+            assert!(t.busy(), "{tool}");
+            assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel], "{tool}");
+            assert!(!t.busy() && !t.wants_ticks(), "{tool}");
+            // The rest of the stroke does nothing.
+            assert!(t.tick(&c, 1.0).is_empty(), "{tool}");
+            assert!(t.pointer(&c, &ev(PointerKind::Drag, 240.0, 150.0, Mods::default())).is_empty(), "{tool}");
+            assert!(t.pointer(&c, &ev(PointerKind::Up, 240.0, 150.0, Mods::default())).is_empty(), "{tool}");
+            // Alt-drag sizes the brush; Escape puts the size back and the rest of that drag does nothing.
+            let size = (t.params.width, t.params.height);
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0, alt));
+            t.pointer(&c, &ev(PointerKind::Drag, 180.0, 170.0, alt));
+            assert_ne!((t.params.width, t.params.height), size, "{tool}");
+            assert!(t.claims_key(&c, ToolKey::Escape), "{tool}");
+            assert!(t.key(&c, ToolKey::Escape, Mods::default()).is_empty(), "{tool}");
+            assert_eq!((t.params.width, t.params.height), size, "{tool}");
+            assert!(!t.claims_key(&c, ToolKey::Escape), "{tool}");
+            t.pointer(&c, &ev(PointerKind::Drag, 200.0, 200.0, alt));
+            assert!(t.pointer(&c, &ev(PointerKind::Up, 200.0, 200.0, alt)).is_empty(), "{tool}");
+            assert_eq!((t.params.width, t.params.height), size, "{tool}");
+        }
     }
 }

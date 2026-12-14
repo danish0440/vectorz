@@ -53,6 +53,8 @@ pub type ProgressSink = Rc<dyn Fn(u64, u64, &str)>;
 struct Scope {
     token: CancelToken,
     sink: Option<ProgressSink>,
+    done: u64,
+    offset: u64,
 }
 
 thread_local! {
@@ -72,7 +74,7 @@ impl Drop for Restore {
 
 /// Run `f` with `token` (and an optional progress `sink`) in effect on this thread.
 pub fn scope<T>(token: &CancelToken, sink: Option<ProgressSink>, f: impl FnOnce() -> T) -> T {
-    let previous = CURRENT.with(|c| c.borrow_mut().replace(Scope { token: token.clone(), sink }));
+    let previous = CURRENT.with(|c| c.borrow_mut().replace(Scope { token: token.clone(), sink, done: 0, offset: 0 }));
     let _restore = Restore(previous);
     f()
 }
@@ -92,19 +94,65 @@ pub fn check() -> Result<(), Cancelled> {
     if is_cancelled() { Err(Cancelled) } else { Ok(()) }
 }
 
+/// Run `f` with this thread's token still in effect and its progress reports dropped: for work
+/// that reports its own steps around calls that report theirs (each file of a batch export).
+pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
+    match CURRENT.with(|c| c.borrow().as_ref().map(|s| s.token.clone())) {
+        Some(token) => scope(&token, None, f),
+        None => f(),
+    }
+}
+
 /// Report that `done` of `total` steps (0: unknown) are finished. A no-op outside a [`scope`]
 /// that has a sink.
 pub fn progress(done: u64, total: u64, what: &str) {
     // The sink runs outside the borrow, so it may itself call back into this module.
-    let sink = CURRENT.with(|c| c.borrow().as_ref().and_then(|s| s.sink.clone()));
-    if let Some(sink) = sink {
+    let report = CURRENT.with(|c| {
+        let mut scope = c.borrow_mut();
+        let scope = scope.as_mut()?;
+        let done = scope.offset.saturating_add(done);
+        let total = if total == 0 { 0 } else { scope.offset.saturating_add(total) };
+        scope.done = scope.done.max(done);
+        scope.sink.clone().map(|sink| (sink, done, total))
+    });
+    if let Some((sink, done, total)) = report {
         sink(done, total, what);
+    }
+}
+
+/// Report one completed step when the total is unknown. The count is shared across the scope.
+pub fn progress_step(what: &str) {
+    let report = CURRENT.with(|c| {
+        let mut scope = c.borrow_mut();
+        let scope = scope.as_mut()?;
+        scope.done = scope.done.saturating_add(1);
+        scope.offset = scope.done;
+        scope.sink.clone().map(|sink| (sink, scope.done))
+    });
+    if let Some((sink, done)) = report {
+        sink(done, 0, what);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncounted_steps_and_counted_progress_share_one_sequence() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let reports = seen.clone();
+        let sink: ProgressSink = Rc::new(move |done, total, _| reports.borrow_mut().push((done, total)));
+        scope(&CancelToken::new(), Some(sink), || {
+            progress(2, 2, "Writing pages");
+            progress_step("Reading image plates");
+            progress_step("Reading image plates");
+            progress(0, 0, "Flattening transparency");
+            progress(1, 2, "Writing pages");
+            progress(2, 2, "Writing pages");
+        });
+        assert_eq!(*seen.borrow(), [(2, 2), (3, 0), (4, 0), (4, 0), (5, 6), (6, 6)]);
+    }
 
     #[test]
     fn only_work_inside_the_scope_is_cancelled() {
@@ -138,5 +186,26 @@ mod tests {
         assert!(r.is_err());
         progress(2, 3, "after");
         assert_eq!(*seen.borrow(), vec![(1, 3, "page".to_string())]);
+    }
+
+    #[test]
+    fn quiet_work_reports_nothing_and_can_still_be_cancelled() {
+        let seen = Rc::new(RefCell::new(vec![]));
+        let sink: ProgressSink = {
+            let seen = seen.clone();
+            Rc::new(move |d, t, w| seen.borrow_mut().push((d, t, w.to_string())))
+        };
+        let t = CancelToken::new();
+        scope(&t, Some(sink), || {
+            progress(0, 2, "file");
+            quiet(|| {
+                progress(0, 1, "artboard");
+                t.cancel();
+                assert_eq!(check(), Err(Cancelled));
+            });
+            progress(1, 2, "file");
+        });
+        assert_eq!(*seen.borrow(), vec![(0, 2, "file".to_string()), (1, 2, "file".to_string())]);
+        assert_eq!(quiet(check), Ok(()), "outside a scope nothing is cancelled");
     }
 }
