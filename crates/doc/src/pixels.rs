@@ -4,27 +4,89 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use vectorz_color::{Color, cms};
+
 use crate::ImageBlob;
+use crate::cmyk::{Inks, extra_samples_tiff_inks};
+
+/// The ink bytes of `c` when it is a CMYK color, each amount 0 to 1 rounded to 0 to 255; `None`
+/// for other colors.
+fn ink_bytes(c: &Color) -> Option<[u8; 4]> {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match *c {
+        Color::Cmyk { c, m, y, k } => Some([q(c), q(m), q(y), q(k)]),
+        _ => None,
+    }
+}
+
+/// Bound the memo for noisy images whose pixels may all have distinct colors.
+fn mapped<const N: usize>(memo: &mut HashMap<[u8; N], Color>, input: [u8; N], f: impl FnOnce() -> Color) -> Color {
+    const MAX_MEMO_COLORS: usize = 65_536;
+    if memo.len() < MAX_MEMO_COLORS { *memo.entry(input).or_insert_with(f) } else { memo.get(&input).copied().unwrap_or_else(f) }
+}
+
+/// Flatten pixel data directly into bytes, without keeping a second copy to concatenate.
+fn all_ink_bytes(inputs: impl Iterator<Item = Color>) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for color in inputs {
+        bytes.extend_from_slice(&ink_bytes(&color)?);
+    }
+    Some(bytes)
+}
 
 /// The most memory the decoded RGBA pixels of one image may take: the allowance the importers
 /// and the renderer decode within (a 60 in sheet at 300 ppi is ~475 MB). The web app has 4 GB to
 /// address and aborts when an allocation fails, so it keeps the decoder's own 512 MB.
 pub const MAX_RASTER_ALLOC: u64 = if cfg!(target_arch = "wasm32") { 512 << 20 } else { 2 << 30 };
 
+/// A box of an image to sample, in 0 to 1 units of its width and height (`None`: all of it), the
+/// pixels to sample from it at most, and the pixel centres to take ([`ImageBlob::sample_pixels`]).
+pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool);
+
+/// An image's width, height, darkness and alpha, one byte a pixel each; the alpha is `None` when
+/// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
+pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
+
 /// The pixels of encoded image `bytes` as RGBA; `None` when they can't be decoded, would take
 /// more than `max` bytes as RGBA, or need more than `max` bytes to decode. The size is read from
 /// the header first: the decoder's limit is on the file's samples, and a gray image is a quarter
 /// of what it becomes here (#1717).
 fn rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
-    let (w, h) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-    if u64::from(w) * u64::from(h) > max / 4 {
+    Some(crate::decode::decode_within(bytes, max).ok()??.0.into_rgba8())
+}
+
+/// An image file's stored size in pixels, read from its header by craft-image-codecs without
+/// decoding any pixels: PNG's IHDR, a JPEG's frame, a TIFF's first full-resolution page, a
+/// still or animated WebP's canvas, BMP's header ([`craft_image_codecs::probe_allocation_size`],
+/// with no size limit), and a GIF's logical screen and the other formats' headers
+/// ([`craft_image_codecs::probe_size`]). Not turned by an EXIF orientation. `None` when no header
+/// gives a size.
+pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::Gif) {
+        // A GIF frame may be larger than the logical screen the image crate gave as its size.
+        return craft_image_codecs::probe_size(bytes).ok();
+    }
+    craft_image_codecs::probe_allocation_size(bytes)
+        .ok()
+        .or_else(|| craft_image_codecs::probe_size(bytes).ok())
+        // A BMP whose pixel data does not match its header (a truncated file, or a header that
+        // declares more pixels than the file holds) is refused by the image crate decoder the
+        // probes use. The BITMAPINFOHEADER still names the size, which Place, Paste and Open
+        // need so they can say the image is too large to draw instead of that its size can't
+        // be read.
+        .or_else(|| bmp_header_size(bytes))
+}
+
+/// Width and height from a BMP file's BITMAPINFOHEADER, without opening it as a decoder would.
+/// Height may be negative (top-down storage); the stored magnitude is the size.
+fn bmp_header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(..2) != Some(b"BM") {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(max);
-    reader.limits(limits);
-    Some(reader.decode().ok()?.into_rgba8())
+    let dim = |at: usize| -> Option<i32> { Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)) };
+    let width = u32::try_from(dim(18)?).ok().filter(|&n| n > 0)?;
+    let height = dim(22)?.unsigned_abs();
+    (height > 0).then_some((width, height))
 }
 
 impl ImageBlob {
@@ -59,6 +121,275 @@ impl ImageBlob {
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(Self::png(png))
+    }
+
+    /// The image with `f` applied to each pixel's color, as Edit › Edit Colors maps colors. A CMYK
+    /// image whose inks [`Self::cmyk`] reads gives `f` each pixel's inks as a CMYK color; any other
+    /// image gives its straight RGB, and its fully transparent pixels are left alone. The new
+    /// image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f`
+    /// gives a CMYK color for every pixel and the image is opaque, carrying the CMYK ICC profile
+    /// of a CMYK source ([`Self::cmyk_icc_profile`]); otherwise it is a PNG of each result's RGB
+    /// with the alpha kept. If `use_embedded_profile` is set, the map sees the source's CMYK
+    /// profile as active when it converts inks to another color model. `None` when the image can't
+    /// be decoded, or when nothing changed: a
+    /// CMYK image whose inks all stay, or an RGB image that stays RGB with the same pixels.
+    pub fn map_colors(&self, use_embedded_profile: bool, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
+        let (inks, alpha) = match extra_samples_tiff_inks(&self.bytes).ok()? {
+            Some((inks, alpha)) => (Some(inks), Some(alpha)),
+            None => (self.cmyk(), None),
+        };
+        if let Some(inks) = inks {
+            let profile = self.cmyk_icc_profile();
+            let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+            let recolor = || Self::map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
+            return match own {
+                Some(own) => cms::with_active(Arc::new(own), recolor),
+                None => recolor(),
+            };
+        }
+        let mut img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let mut memo = HashMap::new();
+        let mut map = |px: &image::Rgba<u8>| {
+            let rgb = [px.0[0], px.0[1], px.0[2]];
+            mapped(&mut memo, rgb, || f(Color::rgb8(rgb[0], rgb[1], rgb[2])))
+        };
+        // A CMYK image has no alpha channel, so an image with transparent pixels stays RGB.
+        if img.pixels().all(|p| p.0[3] == 255) {
+            let (width, height) = img.dimensions();
+            if let Some(inks) = all_ink_bytes(img.pixels().map(&mut map)).and_then(|data| Inks::new(width, height, data)) {
+                return Self::cmyk_tiff(&inks);
+            }
+        }
+        let mut changed = false;
+        for px in img.pixels_mut().filter(|p| p.0[3] > 0) {
+            let [r, g, b, _] = map(px).to_rgba8(1.0);
+            if [r, g, b] != px.0[..3] {
+                px.0[..3].copy_from_slice(&[r, g, b]);
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        Some(Self::png(png))
+    }
+
+    /// Recolor straight inks, retaining alpha in the PNG if the original cannot stay CMYK.
+    fn map_inks(inks: &Inks, alpha: Option<&[u8]>, icc: Option<&[u8]>, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
+        let mut memo = HashMap::new();
+        let mut map = |px: [u8; 4]| {
+            mapped(&mut memo, px, || {
+                let [c, m, y, k] = px.map(|v| f32::from(v) / 255.0);
+                f(Color::cmyk(c, m, y, k))
+            })
+        };
+        let pixels = inks.data.as_chunks::<4>().0;
+        let opaque = alpha.is_none_or(|a| a.iter().all(|&v| v == 255));
+        if opaque && let Some(data) = all_ink_bytes(pixels.iter().copied().map(&mut map)) {
+            if data == inks.data {
+                return None;
+            }
+            let out = Inks::new(inks.width, inks.height, data)?;
+            return Self::cmyk_tiff_with_icc(&out, icc);
+        }
+        let channels = if opaque { 3 } else { 4 };
+        let mut rgb = Vec::with_capacity(pixels.len() * channels);
+        let mut changed = opaque;
+        for (i, &px) in pixels.iter().enumerate() {
+            let a = alpha.map_or(255, |a| a[i]);
+            if a == 0 {
+                rgb.extend_from_slice(&[0; 4]);
+                continue;
+            }
+            let out = map(px);
+            changed |= ink_bytes(&out) != Some(px);
+            let [r, g, b, _] = out.to_rgba8(1.0);
+            rgb.extend_from_slice(&[r, g, b, a][..channels]);
+        }
+        if !changed {
+            return None;
+        }
+        let mut png = Vec::new();
+        let mut file = Cursor::new(&mut png);
+        if opaque {
+            image::RgbImage::from_raw(inks.width, inks.height, rgb)?.write_to(&mut file, image::ImageFormat::Png).ok()?;
+        } else {
+            image::RgbaImage::from_raw(inks.width, inks.height, rgb)?.write_to(&mut file, image::ImageFormat::Png).ok()?;
+        }
+        Some(Self::png(png))
+    }
+
+    /// For each of `picks`, at most its budget of the image's pixels (at least one), spread evenly
+    /// in rows and columns over the pick's box (`[u0, v0, u1, v1]`, where 0 to 1 spans the
+    /// image's width and height from the top left; clipped to the image; `None`: the whole image),
+    /// as straight RGBA. Only pixels whose centres the pick's function takes (in the same 0 to 1
+    /// units) are given, and the function is called once for each pixel sampled. The image is
+    /// decoded once for all the picks. `None` when it can't be decoded within [`MAX_RASTER_ALLOC`].
+    pub fn sample_pixels(&self, picks: &[PixelPick<'_>]) -> Option<Vec<Vec<[u8; 4]>>> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (w, h) = img.dimensions();
+        let (fw, fh) = (f64::from(w), f64::from(h));
+        let span = |a: f64, b: f64, n: f64| {
+            let (a, b) = (a.min(b), a.max(b));
+            ((a * n).floor().clamp(0.0, n) as u32, (b * n).ceil().clamp(0.0, n) as u32)
+        };
+        let sample = |area: Option<[f64; 4]>, budget: usize, keep: &dyn Fn(f64, f64) -> bool| {
+            let [u0, v0, u1, v1] = area.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let (x0, x1) = span(u0, u1, fw);
+            let (y0, y1) = span(v0, v1, fh);
+            if x0 >= x1 || y0 >= y1 {
+                return vec![];
+            }
+            // Rows and columns in proportion to the box, at most `budget` cells in all.
+            let (bw, bh, budget) = (f64::from(x1 - x0), f64::from(y1 - y0), budget.max(1) as f64);
+            let (sx, sy) = if bw * bh <= budget {
+                (1, 1)
+            } else {
+                let rows = (budget * bh / bw).sqrt().floor().clamp(1.0, bh.min(budget));
+                let cols = (budget / rows).floor().clamp(1.0, bw);
+                ((bw / cols).ceil() as usize, (bh / rows).ceil() as usize)
+            };
+            let mut out = vec![];
+            for y in (y0..y1).step_by(sy) {
+                for x in (x0..x1).step_by(sx) {
+                    if keep((f64::from(x) + 0.5) / fw, (f64::from(y) + 0.5) / fh) {
+                        out.push(img.get_pixel(x, y).0);
+                    }
+                }
+            }
+            out
+        };
+        Some(picks.iter().map(|(area, budget, keep)| sample(*area, *budget, *keep)).collect())
+    }
+
+    /// The image as a grayscale PNG: `f` gives each pixel's gray level from its (straight) RGB, and
+    /// the PNG has an alpha channel only when some pixel isn't opaque. `f` runs once per distinct
+    /// color. `None` when the image can't be decoded, or when its file stores grayscale already
+    /// and no visible pixel changed.
+    pub fn map_gray(&self, mut f: impl FnMut([u8; 3]) -> u8) -> Option<ImageBlob> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (width, height) = img.dimensions();
+        let mut memo: HashMap<[u8; 3], u8> = HashMap::new();
+        let mut changed = self.gray_source().is_none();
+        let mut opaque = true;
+        let mut gray_alpha = Vec::with_capacity(img.len() / 2);
+        for px in img.pixels() {
+            let rgb = [px.0[0], px.0[1], px.0[2]];
+            let level = *memo.entry(rgb).or_insert_with(|| f(rgb));
+            changed |= px.0[3] > 0 && [level; 3] != rgb;
+            opaque &= px.0[3] == 255;
+            gray_alpha.extend_from_slice(&[level, px.0[3]]);
+        }
+        if !changed {
+            return None;
+        }
+        let mut png = Vec::new();
+        let mut out = Cursor::new(&mut png);
+        if opaque {
+            let levels = gray_alpha.iter().step_by(2).copied().collect();
+            image::GrayImage::from_raw(width, height, levels)?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        } else {
+            image::GrayAlphaImage::from_raw(width, height, gray_alpha)?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        }
+        Some(Self::png(png))
+    }
+}
+
+/// How a grayscale image's file stores its pixels ([`ImageBlob::gray_source`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraySource {
+    /// One bit a pixel: black and white only.
+    pub one_bit: bool,
+    /// The file has an alpha channel.
+    pub alpha: bool,
+}
+
+impl ImageBlob {
+    /// Whether the image's file stores grayscale or 1-bit pixels (the images a fill color
+    /// colorizes), and how; `None` for color images and data that isn't an image. Reads only its
+    /// header.
+    pub fn gray_source(&self) -> Option<GraySource> {
+        let gray = |one_bit: bool, alpha: bool| Some(GraySource { one_bit, alpha });
+        if let Some((kind, _)) = crate::cmyk::tiff(&self.bytes) {
+            return match kind {
+                tiff::ColorType::Gray(bits) => gray(bits == 1, false),
+                tiff::ColorType::GrayA(bits) => gray(bits == 1, true),
+                _ => None,
+            };
+        }
+        if crate::cmyk::jpeg_components(&self.bytes) == Some(1) {
+            return gray(false, false);
+        }
+        use image::{ExtendedColorType as E, ImageDecoder as _};
+        let reader = image::ImageReader::new(Cursor::new(self.bytes.as_slice())).with_guessed_format().ok()?;
+        match reader.into_decoder().ok()?.original_color_type() {
+            E::L1 => gray(true, false),
+            E::La1 => gray(true, true),
+            E::L2 | E::L4 | E::L8 | E::L16 => gray(false, false),
+            E::La2 | E::La4 | E::La8 | E::La16 => gray(false, true),
+            _ => None,
+        }
+    }
+
+    /// How much of a colorize paint each pixel shows, row by row from the top: how dark the pixel
+    /// is (255 less its Rec. 709 luma) scaled by its alpha, so white and transparent pixels are 0.
+    /// Returns the width, the height and one byte a pixel; `None` when the image can't be decoded
+    /// within [`MAX_RASTER_ALLOC`].
+    pub fn coverage(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (w, h) = img.dimensions();
+        let cover = img
+            .pixels()
+            .map(|p| {
+                let [r, g, b, a] = p.0;
+                let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+                ((255.0 - luma).clamp(0.0, 255.0) * a as f32 / 255.0).round() as u8
+            })
+            .collect();
+        Some((w, h, cover))
+    }
+
+    /// [`Self::coverage`] with the alpha kept apart, for an opaque colorized image
+    /// ([`crate::NodeExtras::colorize_opaque`]): how dark each pixel is (255 less its Rec. 709
+    /// luma), and its alpha, row by row from the top. Returns the width, the height, the darkness
+    /// and the alpha, one byte a pixel each; the alpha is `None` when every pixel is opaque. `None`
+    /// when the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    pub fn darkness_and_alpha(&self) -> Option<DarknessAndAlpha> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (w, h) = img.dimensions();
+        let dark = img
+            .pixels()
+            .map(|p| {
+                let [r, g, b, _] = p.0;
+                let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+                (255.0 - luma).clamp(0.0, 255.0).round() as u8
+            })
+            .collect();
+        let alpha = img.pixels().any(|p| p.0[3] < 255).then(|| img.pixels().map(|p| p.0[3]).collect());
+        Some((w, h, dark, alpha))
+    }
+
+    /// The pixels as straight RGBA, row by row from the top, with the width and the height;
+    /// `None` when the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    pub fn rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (w, h) = img.dimensions();
+        Some((w, h, img.into_raw()))
+    }
+
+    /// The width and height in pixels the image's file says it has; `None` for data that isn't an
+    /// image the decoder reads. Reads only its header.
+    pub fn pixel_size(&self) -> Option<(u32, u32)> {
+        image::ImageReader::new(Cursor::new(self.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions().ok()
+    }
+
+    /// Whether the image's file is a PNG that stores palette indices (an indexed-color image).
+    /// Reads only its header.
+    pub fn indexed_png(&self) -> bool {
+        // The signature, then the IHDR chunk: length, type, width, height, bit depth, color type.
+        self.bytes.starts_with(b"\x89PNG\r\n\x1a\n") && self.bytes.get(12..16) == Some(b"IHDR".as_slice()) && self.bytes.get(25) == Some(&3)
     }
 }
 
@@ -132,6 +463,20 @@ impl ImageBlob {
         Some(out)
     }
 
+    /// Whether any pixel of the image is less than fully opaque. `false` when the image can't be
+    /// decoded. The last image decoded is kept, as for [`Self::sample`].
+    pub fn has_transparency(&self) -> bool {
+        self.decoded().is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
+    }
+
+    /// The alpha of each pixel, row by row from the top: the width, the height and one byte a
+    /// pixel. `None` when the image can't be decoded. The last image decoded is kept, as for
+    /// [`Self::sample`].
+    pub fn alpha(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let img = self.decoded()?;
+        Some((img.width(), img.height(), img.pixels().map(|p| p.0[3]).collect()))
+    }
+
     /// The decoded pixels (the last image decoded is kept for the next sample).
     fn decoded(&self) -> Option<Arc<image::RgbaImage>> {
         thread_local! {
@@ -189,30 +534,70 @@ mod tests {
         image::load_from_memory(&b.bytes).unwrap().to_rgba8().pixels().map(|p| p.0).collect()
     }
 
-    /// A GIF whose `w` × `h` screen holds one opaque red pixel at the top left. The file holds no
-    /// other pixels, and the decoder makes them transparent.
-    fn gif_with_one_red_pixel(w: u16, h: u16) -> Vec<u8> {
-        let mut gif = b"GIF89a".to_vec();
-        gif.extend_from_slice(&w.to_le_bytes());
-        gif.extend_from_slice(&h.to_le_bytes());
-        // Flags for a global color table of two colors, the background and aspect bytes, then the
-        // table: red and black.
-        gif.extend_from_slice(&[0x80, 0, 0, 255, 0, 0, 0, 0, 0]);
-        // A 1 × 1 image at (0, 0), its LZW data (clear, color 0, end), and the end of the file.
-        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3B]);
-        gif
+    /// Sampling reads the pixels of a box of the image, spread to about the budget, and only those
+    /// whose centres `keep` takes.
+    #[test]
+    fn sampled_pixels_stay_in_their_box_and_budget() {
+        // 4 × 2: a red left half and a blue right half.
+        let (r, b) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let img = blob(&[r, r, b, b, r, r, b, b], 4, 2);
+        let any = |_: f64, _: f64| true;
+        let one = |b: &ImageBlob, area: Option<[f64; 4]>, budget: usize| b.sample_pixels(&[(area, budget, &any)]).unwrap().remove(0);
+        assert_eq!(one(&img, None, 100).len(), 8, "the budget covers every pixel");
+        assert_eq!(one(&img, Some([0.5, 0.0, 1.0, 1.0]), 100), vec![b; 4], "the right half");
+        assert_eq!(one(&img, Some([1.0, 1.0, 0.5, 0.0]), 100), vec![b; 4], "a box given backwards");
+        assert!(one(&img, Some([2.0, 0.0, 3.0, 1.0]), 100).is_empty(), "outside the image");
+        assert_eq!(one(&img, None, 2).len(), 2, "every second pixel of every second row");
+        assert_eq!(one(&img, None, 0), vec![r], "a budget of 0 counts as 1");
+        let left = |u: f64, _: f64| u < 0.5;
+        let both = img.sample_pixels(&[(None, 100, &left), (Some([0.5, 0.0, 1.0, 1.0]), 100, &any)]).unwrap();
+        assert_eq!(both, vec![vec![r; 4], vec![b; 4]], "several picks, each with the centres its function takes");
+        let sizes: Vec<usize> = img.sample_pixels(&[(None, 2, &any), (None, 100, &any)]).unwrap().iter().map(Vec::len).collect();
+        assert_eq!(sizes, [2, 8], "each pick keeps to its own budget");
+        // A narrow image keeps to the budget too.
+        let tall = blob(&vec![r; 5000], 1, 5000);
+        let n = one(&tall, None, 100).len();
+        assert!((50..=100).contains(&n), "{n} pixels");
+        assert!(ImageBlob::png(b"not a png".to_vec()).sample_pixels(&[(None, 100, &any)]).is_none());
+    }
+
+    /// An RGBA PNG of `w` × `h` pixels with one opaque red pixel at the top left, the rest
+    /// transparent. Written row by row so the 11,586² allowance image is not held decoded
+    /// while it is encoded.
+    fn png_with_one_red_pixel(w: u32, h: u32) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut row = vec![0u8; 1 + w as usize * 4];
+        row[1..5].copy_from_slice(&[255, 0, 0, 255]);
+        z.write_all(&row).unwrap();
+        row[1..5].fill(0);
+        for _ in 1..h {
+            z.write_all(&row).unwrap();
+        }
+        let idat = [&b"IDAT"[..], &z.finish().unwrap()].concat();
+        let ihdr = [&b"IHDR"[..], &w.to_be_bytes(), &h.to_be_bytes(), &[8, 6, 0, 0, 0]].concat();
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for chunk in [&ihdr[..], &idat[..], b"IEND"] {
+            out.extend((chunk.len() as u32 - 4).to_be_bytes());
+            out.extend(chunk);
+            let mut crc = flate2::Crc::new();
+            crc.update(chunk);
+            out.extend(crc.sum().to_be_bytes());
+        }
+        out
     }
 
     /// The pixels are decoded within the allowance, not within the decoder's own 512 MB: an RGBA
-    /// image of 11,586 × 11,586 pixels (536,941,584 bytes) is recolored and sampled.
+    /// image of 11,586 × 11,586 pixels (536,941,584 bytes) is recolored and sampled. A PNG, not a
+    /// sparse GIF: craft-image-codecs refuses a GIF whose unbacked logical screen is past 256 MiB.
     #[test]
     fn pixels_past_the_decoders_own_limit_are_decoded_within_the_allowance() {
         let (w, h) = (11_586, 11_586);
         let rgba = u64::from(w) * u64::from(h) * 4;
         assert!(rgba > 512 << 20);
-        let gif = gif_with_one_red_pixel(w, h);
-        assert!(rgba_within(&gif, rgba - 1).is_none(), "past the allowance");
-        let b = ImageBlob::new("image/gif", gif);
+        let png = png_with_one_red_pixel(w, h);
+        assert!(rgba_within(&png, rgba - 1).is_none(), "past the allowance");
+        let b = ImageBlob::png(png);
         assert!(b.map_rgb(|[r, g, bl]| [bl, g, r]).is_some(), "red becomes blue");
         assert_eq!(b.sample(0.5, 0.5, 1), Some([255, 0, 0, 255]));
         assert_eq!(b.sample(f64::from(w) - 0.5, f64::from(h) - 0.5, 1), None, "transparent");
@@ -297,5 +682,191 @@ mod tests {
         assert_eq!(b.content_key(), blob(&[[255, 0, 0, 255], [255, 0, 0, 128], [0, 0, 255, 255], [10, 20, 30, 0]], 2, 2).content_key());
         assert!(b.map_rgb(|c| c).is_none(), "nothing changed");
         assert!(ImageBlob::png(vec![1, 2, 3]).map_rgb(|c| c).is_none(), "undecodable");
+    }
+
+    /// The CMYK color a test map gives: `c`'s first channel as cyan ink, the others none.
+    fn cyan_of(c: Color) -> Color {
+        Color::cmyk(c.to_rgb()[0], 0.0, 0.0, 0.0)
+    }
+
+    /// An opaque RGB image whose new colors are all CMYK becomes a CMYK image of those inks; one
+    /// with a transparent pixel stays an RGB PNG.
+    #[test]
+    fn map_colors_stores_cmyk_results_of_an_opaque_image_as_inks() {
+        let opaque = blob(&[[255, 0, 0, 255], [0, 0, 0, 255]], 2, 1);
+        let out = opaque.map_colors(false, cyan_of).unwrap();
+        assert_eq!(out.cmyk().map(|i| i.data), Some(vec![255, 0, 0, 0, 0, 0, 0, 0]));
+        let clear = blob(&[[255, 0, 0, 255], [0, 0, 0, 0]], 2, 1);
+        let out = clear.map_colors(false, cyan_of).unwrap();
+        assert!(!out.is_cmyk(), "an image with transparency keeps its alpha as RGB");
+        assert_eq!(pixels(&out)[1], [0, 0, 0, 0], "the transparent pixel is left alone");
+        assert!(opaque.map_colors(false, |c| c).is_none(), "RGB results with the same pixels change nothing");
+    }
+
+    /// A CMYK image gives the map its inks; CMYK results keep it CMYK with its profile, RGB ones
+    /// make it an RGB PNG, and unchanged inks change nothing.
+    #[test]
+    fn map_colors_maps_the_inks_of_a_cmyk_image() {
+        let inks = Inks::new(2, 1, vec![255, 0, 0, 0, 0, 51, 0, 102]).unwrap();
+        let b = ImageBlob::cmyk_tiff(&inks).unwrap();
+        let mut seen = vec![];
+        let out = b
+            .map_colors(false, |c| {
+                seen.push(c);
+                match c {
+                    Color::Cmyk { c, m, y, k } => Color::cmyk(1.0 - c, m, y, k),
+                    other => other,
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 51.0 / 255.0, 0.0, 102.0 / 255.0)], "each pixel's inks, once each");
+        assert_eq!(out.cmyk().map(|i| i.data), Some(vec![0, 0, 0, 0, 255, 51, 0, 102]), "cyan inverted, the other inks kept");
+        let rgb = b.map_colors(false, |c| c.in_model(cms::Model::Rgb)).unwrap();
+        assert!(!rgb.is_cmyk(), "RGB results make an RGB image");
+        assert_eq!(pixels(&rgb)[0], Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0), "the inks as shown in RGB, opaque");
+        assert!(b.map_colors(false, |c| c).is_none(), "the same inks change nothing");
+    }
+
+    #[test]
+    fn map_colors_uses_the_embedded_profile_only_when_enabled() {
+        let profile = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let inks = Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+        let tagged = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&profile)).unwrap();
+        let rgb = |c: Color| c.in_model(cms::Model::Rgb);
+        let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let tagged_rgb = pixels(&tagged.map_colors(true, rgb).unwrap())[0];
+        let working_rgb = pixels(&tagged.map_colors(false, rgb).unwrap())[0];
+        assert_eq!(working_rgb, magenta.to_rgba8(1.0));
+        let own = cms::active().with_cmyk_icc(&profile).unwrap();
+        assert_eq!(tagged_rgb, cms::with_active(Arc::new(own), || magenta.to_rgba8(1.0)));
+        assert_ne!(tagged_rgb, working_rgb, "the embedded profile changes how its inks display");
+        let changed = tagged.map_colors(true, |c| c.invert_keep_model()).unwrap();
+        assert_eq!(changed.cmyk_icc_profile().as_deref(), Some(profile.as_ref()));
+    }
+
+    /// An uncompressed 1-bit TIFF, BlackIsZero, of `w` × `h` pixels: `rows` holds each row's bits,
+    /// padded to a byte, most significant bit first.
+    fn bilevel_tiff(w: u16, h: u16, rows: &[u8]) -> Vec<u8> {
+        // Tag, type (3 short, 4 long) and value of each entry, in tag order.
+        let data_at = 8 + 2 + 9 * 12 + 4;
+        let entries: [(u16, u16, u32); 9] = [
+            (256, 3, w.into()),
+            (257, 3, h.into()),
+            (258, 3, 1),
+            (259, 3, 1),
+            (262, 3, 1),
+            (273, 4, data_at),
+            (277, 3, 1),
+            (278, 3, h.into()),
+            (279, 4, rows.len() as u32),
+        ];
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, kind, value) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(rows);
+        out
+    }
+
+    fn png_of(img: image::DynamicImage) -> ImageBlob {
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        ImageBlob::png(png)
+    }
+
+    #[test]
+    fn grayscale_and_1_bit_files_are_told_from_color_ones() {
+        let gray = |one_bit, alpha| Some(GraySource { one_bit, alpha });
+        let l8 = png_of(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![0, 255]).unwrap()));
+        assert_eq!(l8.gray_source(), gray(false, false));
+        let la8 = png_of(image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(1, 1, vec![0, 128]).unwrap()));
+        assert_eq!(la8.gray_source(), gray(false, true));
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(&[0, 255, 0, 255], 2, 2, jpeg_encoder::ColorType::Luma).unwrap();
+        assert_eq!(ImageBlob::new("image/jpeg", jpeg).gray_source(), gray(false, false));
+        // Black, white; white, black.
+        let tif = ImageBlob::new("image/tiff", bilevel_tiff(2, 2, &[0b0100_0000, 0b1000_0000]));
+        assert_eq!(tif.gray_source(), gray(true, false));
+        assert_eq!(tif.coverage(), Some((2, 2, vec![255, 0, 0, 255])), "black covers, white doesn't");
+        // Color images and data that isn't an image.
+        assert_eq!(blob(&[[0, 0, 0, 255], [9, 9, 9, 255]], 2, 1).gray_source(), None);
+        assert_eq!(ImageBlob::png(vec![1, 2, 3]).gray_source(), None);
+    }
+
+    #[test]
+    fn coverage_is_darkness_times_alpha() {
+        let la8 = png_of(image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(4, 1, vec![0, 255, 255, 255, 51, 255, 0, 128]).unwrap()));
+        assert_eq!(la8.coverage(), Some((4, 1, vec![255, 0, 204, 128])));
+        assert_eq!(ImageBlob::png(vec![1, 2, 3]).coverage(), None);
+    }
+
+    /// Embedded-image pixels through craft-image-codecs (#778) are those the image crate decoded:
+    /// the same layout and samples for PNG, GIF, WebP, TIFF and BMP at each depth the image
+    /// crate writes, and JPEG samples within two steps.
+    #[test]
+    fn decoded_pixels_are_those_the_image_crate_read() {
+        use image::{DynamicImage as D, ImageFormat as F};
+        let rgba =
+            image::RgbaImage::from_fn(9, 5, |x, y| image::Rgba([(x * 29) as u8, (y * 47) as u8, ((x + 2 * y) * 9) as u8, 255 - (x * y * 6) as u8]));
+        let deep = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(9, 5, |x, y| {
+            image::Rgba([(x * 7_001) as u16, (y * 12_007) as u16, 5, 65_535 - (x * y) as u16])
+        });
+        let images = [
+            D::ImageRgba8(rgba.clone()),
+            D::ImageRgb8(D::ImageRgba8(rgba.clone()).to_rgb8()),
+            D::ImageLuma8(D::ImageRgba8(rgba.clone()).to_luma8()),
+            D::ImageLumaA8(D::ImageRgba8(rgba).to_luma_alpha8()),
+            D::ImageRgba16(deep.clone()),
+            D::ImageLuma16(D::ImageRgba16(deep).to_luma16()),
+        ];
+        let mut checked = 0;
+        for img in &images {
+            for f in [F::Png, F::Gif, F::WebP, F::Tiff, F::Bmp, F::Jpeg] {
+                let mut bytes = Vec::new();
+                if img.write_to(&mut Cursor::new(&mut bytes), f).is_err() {
+                    continue;
+                }
+                let what = format!("{f:?} {:?}", img.color());
+                let want = image::load_from_memory_with_format(&bytes, f).unwrap();
+                let (got, _) = crate::decode::decode_within(&bytes, MAX_RASTER_ALLOC)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"))
+                    .unwrap_or_else(|| panic!("{what}: past the allowance"));
+                let tolerance = if f == F::Jpeg { 2 * 257 } else { 0 };
+                if f != F::Jpeg {
+                    assert_eq!(got.color(), want.color(), "{what}");
+                }
+                let worst = got.to_rgba16().as_raw().iter().zip(want.to_rgba16().as_raw()).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst.is_some_and(|w| w <= tolerance), "{what}: {worst:?}");
+                // Link previews and the checked-image path read the same pixels.
+                let handed = ImageBlob::new(format!("image/{f:?}").to_ascii_lowercase(), bytes.clone())
+                    .checked_with_pixels(false)
+                    .unwrap_or_else(|| panic!("{what}: checked"))
+                    .1
+                    .unwrap_or_else(|| panic!("{what}: checked past the allowance"));
+                assert_eq!(handed.color(), got.color(), "{what} checked");
+                assert_eq!(handed.as_bytes(), got.as_bytes(), "{what} checked");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "{checked}");
+    }
+
+    /// A BMP header that declares 30,000 × 30,000 pixels, with only one pixel of data, still
+    /// reports that size: Paste and Place can then say the image is too large to draw.
+    #[test]
+    fn a_truncated_bmp_header_still_gives_its_declared_size() {
+        let mut bmp = vec![];
+        image::RgbImage::from_pixel(1, 1, image::Rgb([200, 40, 40])).write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+        bmp[18..22].copy_from_slice(&30_000i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&30_000i32.to_le_bytes());
+        assert_eq!(header_size(&bmp), Some((30_000, 30_000)));
+        let (w, h, _) = crate::decode::decoded_layout(&bmp, craft_image_codecs::Format::Bmp).expect("layout from the header");
+        assert_eq!((w, h), (30_000, 30_000));
     }
 }
