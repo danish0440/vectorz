@@ -9,7 +9,7 @@ description = "VectorZ brushes: calligraphic, scatter, art, pattern and bristle 
 workspace = true
 
 [dependencies]
-vectorz-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorz-color = { workspace = true }
 vectorz-doc = { workspace = true }
 kurbo = { workspace = true }
