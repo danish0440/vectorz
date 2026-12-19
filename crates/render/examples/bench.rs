@@ -2,9 +2,9 @@
 // Example (dev tool): unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorz_color::{Color, Paint};
 use vectorz_doc::{Appearance, Document, Node};
-use vectorz_geom::{Affine, Point, Rect, shapes};
 use vectorz_render::{RenderOptions, Renderer};
 
 fn rng(seed: &mut u64) -> f64 {
