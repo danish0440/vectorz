@@ -1,6 +1,6 @@
 //! Effect › Video: De-Interlace and NTSC Colors.
 
-use vectorz_geom::Point;
+use craft_geom::Point;
 
 use super::PixelSpace;
 

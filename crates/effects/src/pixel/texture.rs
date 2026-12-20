@@ -7,9 +7,11 @@
 //! whose slopes, taken in document units, are lit from one side.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::sync::Arc;
 
-use vectorz_geom::{Point, Vec2};
+use craft_geom::{Affine, Point, Vec2};
 
+use super::loaded::{LOADED, LoadedTexture, texture};
 use super::pixelate::{AROUND, Around, Place, Soft, cell, gap, point_in, rand, value_noise};
 use super::{PixelSpace, blur_plane, pick};
 
@@ -65,13 +67,19 @@ impl Grain {
 /// Texturizer's textures, in its Texture menu's order: (label, parameter value).
 pub const TEXTURES: [(&str, &str); 4] = [("Brick", "brick"), ("Burlap", "burlap"), ("Canvas", "canvas"), ("Sandstone", "sandstone")];
 
-/// A Texturizer surface ([`TEXTURES`]), made in code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Texturizer's Texture menu once a texture is loaded: [`TEXTURES`], then the loaded one.
+pub const TEXTURES_LOADED: [(&str, &str); 5] =
+    [("Brick", "brick"), ("Burlap", "burlap"), ("Canvas", "canvas"), ("Sandstone", "sandstone"), ("Loaded Texture", LOADED)];
+
+/// A Texturizer surface ([`TEXTURES`]), made in code or loaded from an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Texture {
     Brick,
     Burlap,
     Canvas,
     Sandstone,
+    /// An image the user loaded ([`LoadedTexture`]).
+    Loaded(Arc<LoadedTexture>),
 }
 
 impl Texture {
@@ -82,13 +90,23 @@ impl Texture {
         pick(&TEXTURES, &Self::ALL, value, Texture::Canvas)
     }
 
+    /// The texture of `value` with `stored` the effect's `textureImage`: the loaded texture for
+    /// [`LOADED`] (any case) when `stored` holds one, else as [`Texture::parse`].
+    pub fn parse_with(value: &str, stored: Option<&str>) -> Self {
+        match stored.filter(|_| value.eq_ignore_ascii_case(LOADED)).and_then(texture) {
+            Some(t) => Texture::Loaded(t),
+            None => Self::parse(value),
+        }
+    }
+
     /// The surface's height at `p` (points at 100 %), in points: slopes of about 1 at most.
-    pub(super) fn height(self, p: Point) -> f64 {
+    pub(super) fn height(&self, p: Point) -> f64 {
         match self {
             Texture::Brick => brick(p),
             Texture::Burlap => weave(p, 7.0, true),
             Texture::Canvas => weave(p, 4.0, false),
             Texture::Sandstone => sandstone(p),
+            Texture::Loaded(t) => t.height(p),
         }
     }
 }
@@ -119,7 +137,7 @@ pub enum Light {
 }
 
 impl Light {
-    const ALL: [Light; 8] =
+    pub(super) const ALL: [Light; 8] =
         [Light::Bottom, Light::BottomLeft, Light::Left, Light::TopLeft, Light::Top, Light::TopRight, Light::Right, Light::BottomRight];
 
     /// The direction of `value` (a [`LIGHT_DIRECTIONS`] value, any case); Top otherwise.
@@ -128,7 +146,7 @@ impl Light {
     }
 
     /// The unit vector towards the light (document axes, y down).
-    fn toward(self) -> Vec2 {
+    pub(super) fn toward(self) -> Vec2 {
         let d = FRAC_1_SQRT_2;
         match self {
             Light::Bottom => Vec2::new(0.0, 1.0),
@@ -269,7 +287,7 @@ impl Tones {
     }
 
     /// The tone at pixel (`x`, `y`) and its slope per document unit along the document's axes.
-    fn slope(&self, x: usize, y: usize, place: &Place) -> (f64, Vec2) {
+    pub(super) fn slope(&self, x: usize, y: usize, place: &Place) -> (f64, Vec2) {
         let gx = 0.5 * (self.get(x + 1, y) - self.get(x.saturating_sub(1), y));
         let gy = 0.5 * (self.get(x, y + 1) - self.get(x, y.saturating_sub(1)));
         // Per pixel → per document unit: through the transpose of the document → pixel map.
@@ -556,18 +574,38 @@ pub(super) fn texturizer(
     w: usize,
     h: usize,
     space: &PixelSpace,
-    texture: Texture,
+    texture: &Texture,
     scaling: f64,
     relief: f64,
     light: Light,
     invert: bool,
 ) {
-    let Some(place) = Place::new(space, w, h) else { return };
+    texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), Affine::IDENTITY);
+}
+
+/// Texturizer with the surface carried through a later Transform effect.
+pub(super) fn texturizer_with_basis(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    texture: &Texture,
+    (scaling, relief, light, invert): (f64, f64, Light, bool),
+    basis: Affine,
+) {
+    let Some(mut place) = Place::new(space, w, h) else { return };
     if !(scaling.is_finite() && scaling > 0.0) {
         return;
     }
     // Slopes over a quarter point of the texture, or half a pixel where pixels are larger.
     let step = (0.25f64).max(0.5 * place.px / scaling);
+    let inverse = basis.inverse();
+    if basis != Affine::IDENTITY {
+        place.to_rel = inverse * place.to_rel;
+    }
+    // Keep measuring the slopes along page axes, where the light direction is defined.
+    let dx = (inverse * Point::new(step, 0.0)).to_vec2();
+    let dy = (inverse * Point::new(0.0, step)).to_vec2();
     let strength = 0.1 * relief.clamp(0.0, 50.0) * if invert { -1.0 } else { 1.0 };
     let toward = light.toward();
     place.each(px, |x, y, p| {
@@ -579,12 +617,11 @@ pub(super) fn texturizer(
         if !(t.x.is_finite() && t.y.is_finite()) {
             return;
         }
-        let at = |dx: f64, dy: f64| texture.height(Point::new(t.x + dx, t.y + dy));
-        let (left, right, up, down) = (at(-step, 0.0), at(step, 0.0), at(0.0, -step), at(0.0, step));
+        let (left, right, up, down) = (texture.height(t - dx), texture.height(t + dx), texture.height(t - dy), texture.height(t + dy));
         let slope = Vec2::new(right - left, down - up) / (2.0 * step);
         // Ridges catch some light from any side and hollows stay in shade, so the surface shows
         // whichever way it runs.
-        let ridge = (at(0.0, 0.0) - 0.25 * (left + right + up + down)) / step;
+        let ridge = (texture.height(t) - 0.25 * (left + right + up + down)) / step;
         *p = premultiply(lit(straight(*p), strength * (facing(slope, toward) + ridge)), f32::from(p[3]) / 255.0);
     });
 }
