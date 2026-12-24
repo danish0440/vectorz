@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
+use craft_geom::SubPath;
 use kurbo::{BezPath, ParamCurveArclen, Point, Shape, Stroke, StrokeOpts};
-use vectorz_geom::SubPath;
 use vectorz_trace::{Method, Mode, Raster, TraceParams, TraceResult, TracedGradient, TracedPath};
 
 use crate::inputs::{Class, Input, Variant};

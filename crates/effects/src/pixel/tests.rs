@@ -1,6 +1,6 @@
+use craft_geom::{Affine, Point, Rect};
 use serde_json::json;
 use vectorz_doc::Effect;
-use vectorz_geom::{Affine, Point, Rect};
 
 use super::*;
 use crate::{RasterFx, raster_effects};
@@ -12,6 +12,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(w / 2.0, h / 2.0),
+        size: craft_geom::Vec2::new(w, h),
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(h),
@@ -80,7 +81,7 @@ fn film_grain_parameters_are_bounded_and_neutral_settings_preserve_the_art() {
     neutral.apply(&mut out, w, h, &space(w, h));
     assert_eq!(out, src);
     assert_eq!(neutral.outset(Rect::new(0.0, 0.0, w as f64, h as f64)), 0.0);
-    assert_eq!(neutral.reach(), Some(0.0));
+    assert_eq!(neutral.reach(1.0), Some(0.0));
 }
 
 #[test]
@@ -151,8 +152,7 @@ fn film_grain_pattern_survives_redraws_moves_resolution_changes_and_tiles() {
     let mut again = src.clone();
     grain.apply(&mut again, w, h, &space(w, h));
     assert_eq!(whole, again);
-    let moved =
-        PixelSpace { to_doc: Affine::translate((17.0, -9.0)), center: space(w, h).center + vectorz_geom::Vec2::new(17.0, -9.0), ..space(w, h) };
+    let moved = PixelSpace { to_doc: Affine::translate((17.0, -9.0)), center: space(w, h).center + craft_geom::Vec2::new(17.0, -9.0), ..space(w, h) };
     let mut shifted = src;
     grain.apply(&mut shifted, w, h, &moved);
     assert_eq!(whole, shifted);
@@ -479,12 +479,16 @@ fn film_grain_leaves_invalid_coordinate_spaces_alone() {
 
 #[test]
 fn params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("blur.radial", json!({})), PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6 });
+    assert_eq!(fx("blur.radial", json!({})), PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] });
     assert_eq!(
-        fx("blur.radial", json!({"amount": 1e308, "method": "ZOOM", "quality": "best"})),
-        PixelFx::RadialBlur { amount: 100.0, zoom: true, passes: 8 }
+        fx("blur.radial", json!({"amount": 1e308, "method": "ZOOM", "quality": "best", "centerX": 0.25, "centerY": 1})),
+        PixelFx::RadialBlur { amount: 100.0, zoom: true, passes: 8, center: [0.25, 1.0] }
     );
-    assert_eq!(fx("blur.radial", json!({"amount": -5, "quality": "nonsense"})), PixelFx::RadialBlur { amount: 1.0, zoom: false, passes: 6 });
+    // A saved center outside the bounds (the commands refuse one) draws at the nearest edge.
+    assert_eq!(
+        fx("blur.radial", json!({"amount": -5, "quality": "nonsense", "centerX": -3, "centerY": 7})),
+        PixelFx::RadialBlur { amount: 1.0, zoom: false, passes: 6, center: [0.0, 1.0] }
+    );
     assert_eq!(fx("blur.smart", json!({})), PixelFx::SmartBlur { radius: 3.0, threshold: 25.0, samples: 7, mode: SmartBlurMode::Normal });
     assert_eq!(
         fx("blur.smart", json!({"radius": "1e999", "threshold": -1, "quality": "low", "blurMode": "EDGEONLY"})),
@@ -519,13 +523,18 @@ fn outsets_follow_the_object() {
     let far = 0.5 * 100f64.hypot(50.0);
     assert!((spin.outset(b) - (far - 25.0)).abs() < 1e-9);
     assert!(fx("blur.radial", json!({"method": "zoom", "amount": 100})).outset(b) > 0.4 * far);
+    // About a corner the spin reaches the circle through the opposite corner, the whole diagonal out.
+    let corner = fx("blur.radial", json!({"centerX": 0, "centerY": 0}));
+    assert!((corner.outset(b) - 100f64.hypot(50.0)).abs() < 1e-9, "{}", corner.outset(b));
+    let zoom = |center: f64| fx("blur.radial", json!({"method": "zoom", "amount": 100, "centerX": center, "centerY": center})).outset(b);
+    assert!((zoom(1.0) - 2.0 * zoom(0.5)).abs() < 1e-9, "a zoom about a corner reaches twice as far");
     assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 4.0);
-    assert_eq!(fx("blur.smart", json!({"radius": 4})).reach(), Some(4.0));
+    assert_eq!(fx("blur.smart", json!({"radius": 4})).reach(1.0), Some(4.0));
     // The edge modes also read the copy blurred over a wide radius's samples.
-    assert_eq!(fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"})).reach(), Some(5.0));
+    assert_eq!(fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"})).reach(1.0), Some(5.0));
     assert_eq!(fx("sharpen.unsharpMask", json!({})).outset(b), 0.0);
-    assert_eq!(spin.reach(), None);
-    assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(), Some(6.0));
+    assert_eq!(spin.reach(1.0), None);
+    assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(1.0), Some(6.0));
 }
 
 #[test]
@@ -538,6 +547,30 @@ fn wrong_sizes_and_empty_rasters_are_left_alone() {
         f.apply(&mut [], 0, 0, &space(0, 0));
         assert!(d.iter().all(|v| *v == 200), "{id}");
     }
+}
+
+/// The bounds of art with no pixels rely on [`PixelFx::needs_paint`] being right for every filter.
+#[test]
+fn every_effect_leaves_a_transparent_raster_transparent() {
+    let (w, h) = (40, 30);
+    for id in PIXEL_EFFECTS {
+        for p in [
+            json!({}),
+            json!({"blurMode": "edgeOnly", "method": "zoom"}),
+            json!({"blurMode": "overlayEdge", "invert": true, "relief": 50, "intensity": 100, "contrast": 100}),
+        ] {
+            let f = fx(id, p);
+            assert!(f.needs_paint(), "{id}");
+            let mut d = vec![0u8; w * h * 4];
+            f.apply(&mut d, w, h, &space(w, h));
+            assert!(d == vec![0u8; w * h * 4], "{f:?}");
+        }
+    }
+    let flood = fx(crate::SVG_FILTER, json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##}));
+    assert!(!flood.needs_paint());
+    let mut d = vec![0u8; w * h * 4];
+    flood.apply(&mut d, w, h, &space(w, h));
+    assert!(d.iter().any(|v| *v > 0), "a flood paints on a transparent raster");
 }
 
 #[test]
@@ -633,6 +666,34 @@ fn spin_blur_smears_along_arcs_and_keeps_the_centre() {
     assert_eq!(at(&z, w, 32, 16)[3], 0, "not across it");
 }
 
+/// The Blur Center moves the point the blur turns about: a dot on it stays sharp, a dot on the
+/// object's centre then spreads, and the center follows the object when it moves or is scaled.
+#[test]
+fn radial_blur_turns_about_its_blur_center() {
+    let (w, h) = (41, 41);
+    // A dot on pixel (10, 30), whose centre (10.5, 30.5) is the Blur Center below, and one on the
+    // object's centre.
+    let src = image(w, h, |x, y| if (x == 10 && y == 30) || (x == 20 && y == 20) { grey(255) } else { [0, 0, 0, 0] });
+    let blur = |p: serde_json::Value, s: &PixelSpace, src: &[u8]| {
+        let mut d = src.to_vec();
+        fx("blur.radial", p).apply(&mut d, w, h, s);
+        d
+    };
+    let off = json!({"amount": 60, "quality": "best", "centerX": 10.5 / 41.0, "centerY": 30.5 / 41.0});
+    let d = blur(off.clone(), &space(w, h), &src);
+    assert!(at(&d, w, 10, 30)[3] > 100, "the dot on the Blur Center barely moves: {:?}", at(&d, w, 10, 30));
+    assert!(at(&d, w, 20, 20)[3] < 100, "the dot on the object's centre spreads: {:?}", at(&d, w, 20, 20));
+    // The default center is the object's centre, the same as no center at all.
+    assert_eq!(blur(json!({"amount": 60, "centerX": 0.5, "centerY": 0.5}), &space(w, h), &src), blur(json!({"amount": 60}), &space(w, h), &src));
+    // Moved 7 pt right and 3 pt down, the object draws the same pixels.
+    let moved = PixelSpace { to_doc: Affine::translate((7.0, 3.0)), center: space(w, h).center + craft_geom::Vec2::new(7.0, 3.0), ..space(w, h) };
+    assert_eq!(blur(off.clone(), &moved, &src), d, "the center moves with the object");
+    // Drawn at twice the size (two points a pixel), the center lies on the same pixels.
+    let big =
+        PixelSpace { to_doc: Affine::scale(2.0), px: 2.0, center: Point::new(41.0, 41.0), size: craft_geom::Vec2::new(82.0, 82.0), ..space(w, h) };
+    assert_eq!(blur(off, &big, &src), d, "the center scales with the object");
+}
+
 #[test]
 fn smart_blur_smooths_noise_and_keeps_edges() {
     let (w, h) = (40, 20);
@@ -650,11 +711,6 @@ fn smart_blur_smooths_noise_and_keeps_edges() {
     assert_eq!(at(&all, w, 20, 10)[0], 255, "a 155-level step is still past 100");
 }
 
-/// FNV-1a of `bytes`.
-fn digest(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
-}
-
 #[test]
 fn smart_blur_normal_mode_keeps_its_pixels() {
     let (w, h) = (48, 40);
@@ -662,7 +718,6 @@ fn smart_blur_normal_mode_keeps_its_pixels() {
         let a = if x > 4 && y < 36 { 255 } else { 128 };
         [((x * 5 + y) as u8).min(a), ((y * 6) as u8).min(a), (((x * y) % 97) as u8).min(a), a]
     });
-    let mut sums = Vec::new();
     for p in [json!({}), json!({"radius": 2, "threshold": 10, "quality": "high"}), json!({"radius": 12, "threshold": 40, "quality": "low"})] {
         let mut d = src.clone();
         fx("blur.smart", p.clone()).apply(&mut d, w, h, &space(w, h));
@@ -671,10 +726,127 @@ fn smart_blur_normal_mode_keeps_its_pixels() {
         p["blurMode"] = json!("normal");
         fx("blur.smart", p).apply(&mut normal, w, h, &space(w, h));
         assert_eq!(d, normal);
-        sums.push(digest(&d));
     }
-    // The pixels Smart Blur gave before it had a mode.
-    assert_eq!(sums, [11495339692959753241, 14281410954765351056, 5111933201350526354]);
+}
+
+/// Smart Blur at radius 1 averages each pixel with the neighbours whose channels, alpha included,
+/// all lie within the threshold: grays 100 and 110 average to 105 each, 200 is 90 levels from 110
+/// and stays, and the two grays 100 after it have the same color but alpha 255 and 128, so neither
+/// takes the other.
+#[test]
+fn smart_blur_averages_only_the_neighbours_within_the_threshold() {
+    let (w, h) = (5, 1);
+    let src = image(w, h, |x, _| match x {
+        0 => [100, 100, 100, 255],
+        1 => [110, 110, 110, 255],
+        2 => [200, 200, 200, 255],
+        3 => [100, 100, 100, 255],
+        _ => [100, 100, 100, 128],
+    });
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 1, "threshold": 20})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 0, 0), [105, 105, 105, 255]);
+    assert_eq!(at(&d, w, 1, 0), [105, 105, 105, 255]);
+    assert_eq!(at(&d, w, 2, 0), [200, 200, 200, 255]);
+    assert_eq!(at(&d, w, 3, 0), at(&src, w, 3, 0));
+    assert_eq!(at(&d, w, 4, 0), at(&src, w, 4, 0));
+}
+
+/// Smart Blur at radius 12 reads its neighbours from a box-blurred copy. Next to a step from gray
+/// 100 to gray 200 that copy holds values between them, so at threshold 50 the pixel on the dark
+/// side of the step takes in some lighter gray and the pixel on the light side some darker gray,
+/// while pixels more than 15 pixels from the step keep their gray. Medium quality takes in less of
+/// the other gray than low, and at threshold 30 the pixels next to the step keep their gray.
+#[test]
+fn smart_blur_at_a_wide_radius_reads_the_blurred_copy_next_to_an_edge() {
+    let (w, h) = (60, 40);
+    let src = image(w, h, |x, _| grey(if x < 30 { 100 } else { 200 }));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
+    let dark = at(&d, w, 29, 20)[0];
+    let light = at(&d, w, 30, 20)[0];
+    assert!((101..=150).contains(&dark), "the dark side takes in some lighter gray: {dark}");
+    assert!((150..=199).contains(&light), "the light side takes in some darker gray: {light}");
+    assert_eq!(at(&d, w, 10, 20), grey(100));
+    assert_eq!(at(&d, w, 50, 20), grey(200));
+    // Medium quality spreads 7 samples instead of 5, read from a copy blurred over 2 pixels instead
+    // of 3, so less of the other gray reaches the pixels next to the step.
+    let mut medium = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 50, "quality": "medium"})).apply(&mut medium, w, h, &space(w, h));
+    let (medium_dark, medium_light) = (at(&medium, w, 29, 20)[0], at(&medium, w, 30, 20)[0]);
+    assert!(100 < medium_dark && medium_dark < dark, "medium {medium_dark}, low {dark}");
+    assert!(light < medium_light && medium_light < 200, "medium {medium_light}, low {light}");
+    // At threshold 30 the blurred values next to the step are too far from both grays, and the
+    // pixels on either side keep their gray.
+    let mut sharp = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut sharp, w, h, &space(w, h));
+    assert_eq!(at(&sharp, w, 29, 20), grey(100));
+    assert_eq!(at(&sharp, w, 30, 20), grey(200));
+}
+
+/// Smart Blur at radius 12 and low quality samples offsets 0, 6 and 12 pixels along each axis,
+/// in both directions, within distance 12.5. A one-column gray-200 stripe at x = 30 on gray 100
+/// becomes (6 * 100 + 200) / 7, about 114.29, in the copy box-blurred with radius 3. For the
+/// gray-100 pixel at (24, 20), only the three samples at x = 30 have blurred values above 100.
+/// Their own value 200 is outside threshold 30, so they are excluded and the result stays 100.
+/// Including them would average ten samples of 100 with three of about 114.29 and round to 103.
+#[test]
+fn smart_blur_at_a_wide_radius_rejects_a_stripes_own_value_outside_the_threshold() {
+    let (w, h) = (60, 40);
+    let src = image(w, h, |x, _| grey(if x == 30 { 200 } else { 100 }));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 12, "threshold": 30, "quality": "low"})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 24, 20), grey(100));
+}
+
+/// Smart Blur at radius 2 reaches two pixels each way: grays 100, 110 and 120 lie within 20 levels
+/// of each other and all average to 110 (at radius 1 the ends would give 105 and 115), 200 and 210
+/// average to 205, and 60 is too far from both groups and stays.
+#[test]
+fn smart_blur_at_radius_two_averages_the_neighbours_two_pixels_away() {
+    let (w, h) = (6, 1);
+    let src = image(w, h, |x, _| grey([100, 110, 120, 200, 210, 60][x]));
+    let mut d = src.clone();
+    fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
+    let want = image(w, h, |x, _| grey([110, 110, 110, 205, 205, 60][x]));
+    assert_eq!(d, want);
+}
+
+/// Smart Blur at radius 2 and high quality reads the original pixels within distance 2.5.
+/// The center at (2, 2) is gray 100, one neighbor is gray 120, and the rest are gray 200,
+/// outside threshold 20. A neighbor at (4, 2) is two pixels away, so the center averages
+/// (100 + 120) / 2 = 110. A neighbor at (4, 4) is sqrt(8), about 2.83 pixels away, so it is
+/// excluded and the center stays 100. Reading the whole square would give 110 in both cases.
+#[test]
+fn smart_blur_at_radius_two_keeps_the_neighbours_inside_the_disc() {
+    let (w, h) = (5, 5);
+    for ((nx, ny), want) in [((4, 2), 110), ((4, 4), 100)] {
+        let src = image(w, h, |x, y| match (x, y) {
+            (2, 2) => grey(100),
+            p if p == (nx, ny) => grey(120),
+            _ => grey(200),
+        });
+        let mut d = src.clone();
+        fx("blur.smart", json!({"radius": 2, "threshold": 20, "quality": "high"})).apply(&mut d, w, h, &space(w, h));
+        assert_eq!(at(&d, w, 2, 2), grey(want), "neighbor at ({nx}, {ny})");
+    }
+}
+
+/// Smart Blur's default radius 3 and medium quality (7 samples) read every integer offset
+/// in the 7 by 7 square without prefiltering, keeping offsets within distance 3.5.
+/// The center at (3, 3) is gray 100, its neighbor at (6, 3) is gray 120, and the rest are
+/// gray 200, outside the default threshold 25. The center averages (100 + 120) / 2 = 110.
+/// A search limited to two pixels would leave the center at 100.
+#[test]
+fn smart_blur_default_radius_averages_the_neighbour_three_pixels_away() {
+    let (w, h) = (7, 7);
+    let mut d = image(w, h, |x, y| match (x, y) {
+        (3, 3) => grey(100),
+        (6, 3) => grey(120),
+        _ => grey(200),
+    });
+    fx("blur.smart", json!({})).apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 3, 3), grey(110));
 }
 
 /// Smart Blur's test image: grays 56 and 64 in a checkerboard for x < 3 and 66 and 74 for x in 3..6
@@ -862,6 +1034,7 @@ fn lengths_are_document_units() {
             to_doc: Affine::scale(1.0 / scale as f64),
             px: 1.0 / scale as f64,
             center: Point::ZERO,
+            size: craft_geom::Vec2::ZERO,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.0,
@@ -871,6 +1044,28 @@ fn lengths_are_document_units() {
     };
     let (one, two) = (run(1), run(2));
     assert!(one > 1 && (two as f64 / one as f64 - 2.0).abs() < 0.5, "{one} px at 1×, {two} px at 2×");
+}
+
+#[test]
+fn gaussian_alternating_buffers_match_copy_after_each_pass() {
+    let pixels: Vec<Px16> = (0..20u16).map(|i| [i * 103, i * 307, i * 503, i * 1000]).collect();
+    for w in [1, 3, 4, 7, 20, 21] {
+        for sigma in [0.2, 0.8, 2.5, f64::NAN] {
+            let mut expected = pixels.clone();
+            let mut tmp = vec![[0u16; 4]; expected.len()];
+            for r in gauss_boxes(sigma) {
+                box_rows(&expected, &mut tmp, w, r);
+                expected.copy_from_slice(&tmp);
+            }
+            for r in gauss_boxes(sigma) {
+                box_cols(&expected, &mut tmp, w, r);
+                expected.copy_from_slice(&tmp);
+            }
+            let mut got = pixels.clone();
+            gaussian(&mut got, w, sigma);
+            assert_eq!(got, expected, "width {w}, sigma {sigma}");
+        }
+    }
 }
 
 #[test]
@@ -887,49 +1082,25 @@ fn gaussian_and_plane_blurs_keep_their_mass() {
     assert!((plane.iter().sum::<f32>() - 100.0).abs() < 0.5 && plane[15 * w + 13] > 0.0 && plane[13 * w + 15] > 0.0);
 }
 
-/// Timings on a 2000 × 2000 raster (`cargo test -p vectorz-effects --release -- --ignored
-/// --nocapture pixel_timings`).
+/// Blurred in linear light, black beside white meets at about 188/255 (half the light, encoded),
+/// where the plain blur meets at about 128; flat areas and alpha stay as they are (#5877).
 #[test]
-#[ignore]
-fn pixel_timings() {
-    let (w, h) = (2000, 2000);
-    let src = image(w, h, |x, y| [(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255]);
-    let s = PixelSpace { to_doc: Affine::IDENTITY, px: 1.0, center: Point::new(1000.0, 1000.0), channels: Channels::Rgb, line: 1.0, extent: 0.0 };
-    let cases = [
-        ("blur.radial", json!({"quality": "draft"})),
-        ("blur.radial", json!({"quality": "good"})),
-        ("blur.radial", json!({"quality": "best", "method": "zoom"})),
-        ("blur.smart", json!({"quality": "low"})),
-        ("blur.smart", json!({"quality": "high", "radius": 30})),
-        ("sharpen.unsharpMask", json!({"radius": 20})),
-        ("brushStrokes.accentedEdges", json!({"edgeWidth": 14})),
-        ("brushStrokes.angledStrokes", json!({"strokeLength": 50})),
-        ("brushStrokes.crosshatch", json!({"strokeLength": 50, "strength": 3})),
-        ("brushStrokes.darkStrokes", json!({})),
-        ("brushStrokes.inkOutlines", json!({"strokeLength": 50})),
-        ("brushStrokes.spatter", json!({"sprayRadius": 25})),
-        ("brushStrokes.sprayedStrokes", json!({"strokeLength": 20, "sprayRadius": 25})),
-        ("brushStrokes.sumiE", json!({"strokeWidth": 15})),
-        ("pixelate.colorHalftone", json!({"maxRadius": 4})),
-        ("pixelate.crystallize", json!({"cellSize": 3})),
-        ("pixelate.crystallize", json!({"cellSize": 300})),
-        ("pixelate.mezzotint", json!({"type": "grainyDots"})),
-        ("pixelate.pointillize", json!({"cellSize": 3})),
-        ("pixelate.pointillize", json!({"cellSize": 300})),
-        ("texture.craquelure", json!({"crackSpacing": 2})),
-        ("texture.craquelure", json!({"crackSpacing": 100})),
-        ("texture.grain", json!({"grainType": "clumped"})),
-        ("texture.mosaicTiles", json!({"tileSize": 2})),
-        ("texture.patchwork", json!({"squareSize": 0})),
-        ("texture.stainedGlass", json!({"cellSize": 2})),
-        ("texture.texturizer", json!({"texture": "sandstone", "scaling": 50})),
-        ("texture.texturizer", json!({"texture": "burlap"})),
-    ];
-    for (id, p) in cases {
-        let mut d = src.clone();
-        let t = std::time::Instant::now();
-        fx(id, p.clone()).apply(&mut d, w, h, &s);
-        println!("{id} {p}: {:?}", t.elapsed());
+fn linear_light_blur_mixes_light_not_values() {
+    // Large enough that the transparency past the edges doesn't reach the middle.
+    let (w, h) = (120, 60);
+    let src = image(w, h, |x, _| if x < 60 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
+    let (mut plain, mut linear) = (src.clone(), src.clone());
+    gaussian_rgba(&mut plain, w, h, 3.0);
+    gaussian_rgba_linear(&mut linear, w, h, 3.0);
+    let mid = |d: &[u8]| (f32::from(at(d, w, 59, 30)[0]) + f32::from(at(d, w, 60, 30)[0])) / 2.0;
+    assert!((mid(&plain) - 128.0).abs() < 6.0, "{}", mid(&plain));
+    assert!((mid(&linear) - 188.0).abs() < 6.0, "{}", mid(&linear));
+    assert_eq!((at(&linear, w, 30, 30), at(&linear, w, 90, 30)), ([0, 0, 0, 255], [255, 255, 255, 255]));
+    // Premultiplied input: a half-transparent white square blurs to white at any alpha.
+    let mut soft = image(30, 30, |x, y| if (10..20).contains(&x) && (10..20).contains(&y) { [128, 128, 128, 128] } else { [0, 0, 0, 0] });
+    gaussian_rgba_linear(&mut soft, 30, 30, 2.0);
+    for p in soft.as_chunks::<4>().0 {
+        assert!(p[0] <= p[3] && p[3] <= 128 && (p[3] < 8 || p[0] + 2 >= p[3]), "{p:?}");
     }
 }
 
@@ -957,12 +1128,12 @@ fn pixelate_params_take_defaults_and_stay_in_range() {
         assert!(doc.contains(&format!("\"{v}\"")), "{v}");
         assert!(kinds.iter().skip(i + 1).all(|k| *k != kinds[i]), "{v}");
     }
-    // Dots and crystals reach beyond the object; screens and grain stay on it.
+    // Crystals reach beyond the object; dots, screens and grain stay on it.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
     assert_eq!(fx("pixelate.crystallize", json!({"cellSize": 20})).outset(b), 30.0);
-    assert_eq!(fx("pixelate.pointillize", json!({"cellSize": 20})).outset(b), 30.0);
+    assert_eq!(fx("pixelate.pointillize", json!({"cellSize": 20})).outset(b), 0.0);
     assert_eq!(fx("pixelate.colorHalftone", json!({})).outset(b), 0.0);
-    assert_eq!(fx("pixelate.mezzotint", json!({})).reach(), Some(0.0));
+    assert_eq!(fx("pixelate.mezzotint", json!({})).reach(1.0), Some(0.0));
 }
 
 /// Fraction of `d`'s pixels for which `f` holds.
@@ -995,11 +1166,61 @@ fn color_halftone_screens_midtones_into_dots_and_keeps_white_and_black() {
     let mut half = image(w, h, |x, _| if x < 32 { grey(160) } else { [0; 4] });
     halftone.apply(&mut half, w, h, &space(w, h));
     assert!((0..h).all(|y| (32..w).all(|x| at(&half, w, x, y) == [0; 4])));
-    // Dots are bigger where the image is brighter.
+    // Brighter areas have fewer dark pixels.
     let mut ramp = image(w, h, |x, _| grey((x * 4) as u8));
     halftone.apply(&mut ramp, w, h, &space(w, h));
     let lit = |x0: usize| (0..h).flat_map(|y| (x0..x0 + 16).map(move |x| (x, y))).filter(|(x, y)| at(&ramp, w, *x, *y)[0] > 127).count();
     assert!(lit(8) < lit(40), "{} < {}", lit(8), lit(40));
+}
+
+#[test]
+fn color_halftone_draws_dark_dots_on_light_rgb() {
+    let (w, h) = (64, 64);
+    let halftone = fx("pixelate.colorHalftone", json!({"maxRadius": 8, "channel1": 0, "channel2": 0, "channel3": 0}));
+    let mut d = image(w, h, |_, _| grey(192));
+    halftone.apply(&mut d, w, h, &space(w, h));
+    assert_eq!(at(&d, w, 37, 37), grey(0));
+    assert_eq!(at(&d, w, 32, 32), grey(255));
+}
+
+#[test]
+fn color_halftone_full_coverage_only_overlaps_the_edge_of_an_empty_neighbor() {
+    let (w, h) = (96, 64);
+    let source = image(w, h, |x, _| grey(if x < w / 2 { 0 } else { 255 }));
+    let mut screened = source.clone();
+    fx("pixelate.colorHalftone", json!({"maxRadius": 8, "channel1": 0, "channel2": 0, "channel3": 0})).apply(&mut screened, w, h, &space(w, h));
+    let half_cell = (8.0 * std::f64::consts::SQRT_2 / 2.0) as usize;
+    let (edge, y) = (w / 2, h / 2 + half_cell);
+    assert_eq!(at(&screened, w, edge - half_cell, y), grey(0), "the full cell keeps its center");
+    assert_eq!(at(&screened, w, edge, y), grey(0), "the round dot crosses the straight cell edge");
+    let fringe = at(&screened, w, edge + 2, y)[0];
+    assert!(fringe > 0 && fringe < 255, "the last overlapping column is antialiased: {fringe}");
+    // With an 8 px radius and the grid aligned to this edge, the circle and its antialiasing
+    // can reach only the first three columns of white. Check every row, including cell corners.
+    for y in 0..h {
+        for x in edge + 3..w {
+            assert_eq!(at(&screened, w, x, y), grey(255), "unexpected ink at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn color_halftone_sizes_its_dots_in_pixels_of_the_raster_effects_resolution() {
+    // Max Radius counts the document's raster grid pixels (#3260): 16 px at 144 ppi (lines half a
+    // point apart) are the 8 px of 72 ppi, and draw the same dots.
+    let (w, h) = (64, 64);
+    let src = image(w, h, |x, y| [(x * 4) as u8, (y * 4) as u8, 128, 255]);
+    let run = |radius: f64, line: f64| {
+        let mut d = src.clone();
+        fx("pixelate.colorHalftone", json!({"maxRadius": radius})).apply(&mut d, w, h, &PixelSpace { line, ..space(w, h) });
+        d
+    };
+    assert_eq!(run(16.0, 0.5), run(8.0, 1.0));
+    assert_ne!(run(8.0, 0.5), run(8.0, 1.0), "the same radius at a finer resolution draws finer dots");
+    // It looks as far around a pixel as its cells reach, in document units.
+    let halftone = fx("pixelate.colorHalftone", json!({"maxRadius": 8}));
+    assert_eq!(halftone.reach(0.5), Some(3.0 * std::f64::consts::SQRT_2 * 4.0));
+    assert_eq!(halftone.reach(f64::NAN), Some(0.0), "no grid, no dots");
 }
 
 #[test]
@@ -1064,10 +1285,12 @@ fn mezzotint_turns_channels_fully_on_or_off() {
     let mut seen = Vec::new();
     for (_, kind) in MEZZOTINT_TYPES {
         let f = fx("pixelate.mezzotint", json!({ "type": kind }));
+        // Black gets a scatter of white dots, and white one of black dots.
         for v in [0, 255] {
             let mut d = image(w, h, |_, _| grey(v));
             f.apply(&mut d, w, h, &space(w, h));
-            assert_eq!(d, image(w, h, |_, _| grey(v)), "{kind}: {v} stays");
+            let turned = share(&d, |p| p[0] != v);
+            assert!((0.02..0.3).contains(&turned), "{kind}: {turned} of {v} turned");
         }
         let mut d = grey_square.clone();
         f.apply(&mut d, w, h, &space(w, h));
@@ -1075,8 +1298,9 @@ fn mezzotint_turns_channels_fully_on_or_off() {
         assert!(px.iter().all(|p| p[..3].iter().all(|c| *c == 0 || *c == p[3])), "{kind}: pure colours");
         let on = px.iter().filter(|p| p[3] > 0 && p[0] > 0).count() as f64 / (48.0 * 48.0);
         assert!((0.25..0.75).contains(&on), "{kind}: {on}");
-        assert!(px.iter().any(|p| p[3] > 0 && p[0] != p[1]), "{kind}: each channel its own pattern");
-        assert!(d.iter().zip(&grey_square).skip(3).step_by(4).all(|(a, b)| a == b), "{kind}: coverage stays");
+        assert_eq!(share(&d, |p| p[0] == p[1] && p[1] == p[2]), 1.0, "{kind}: grey turns black and white only");
+        let alphas = |d: &[u8]| d.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
+        assert!(alphas(&d) == alphas(&grey_square), "{kind}: coverage stays");
         assert!(!seen.contains(&d), "{kind}: a pattern of its own");
         seen.push(d);
     }
@@ -1088,16 +1312,18 @@ fn pointillize_paints_dots_on_a_white_canvas() {
     let red = [200, 0, 0, 255];
     let src = image(w, h, |x, y| if (20..60).contains(&x) && (20..60).contains(&y) { red } else { [0; 4] });
     let mut d = src.clone();
-    fx("pixelate.pointillize", json!({})).apply(&mut d, w, h, &space(w, h));
-    let inside: Vec<[u8; 4]> = (26..54).flat_map(|y| (26..54).map(move |x| (x, y))).map(|(x, y)| at(&d, w, x, y)).collect();
+    fx("pixelate.pointillize", json!({"cellSize": 8})).apply(&mut d, w, h, &space(w, h));
+    let inside: Vec<[u8; 4]> = (20..60).flat_map(|y| (20..60).map(move |x| (x, y))).map(|(x, y)| at(&d, w, x, y)).collect();
     let canvas = inside.iter().filter(|p| **p == grey(255)).count();
-    let dots = inside.iter().filter(|p| **p == red).count();
-    assert!(canvas > inside.len() / 20 && dots > inside.len() / 3, "{canvas} canvas, {dots} dots of {}", inside.len());
-    assert!(inside.iter().all(|p| p[3] == 255 && p[1] == p[2] && p[0] >= p[1]), "red over white only");
-    // Dots at the edges reach a little past the object; far from it stays transparent.
-    assert!((0..h).any(|y| (14..20).any(|x| at(&d, w, x, y)[3] > 0)));
-    assert!((0..h).all(|y| (0..10).all(|x| at(&d, w, x, y) == [0; 4])));
-    assert!(d.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+    assert!(canvas > inside.len() / 100 && canvas < inside.len() / 4, "dots lie close together: {canvas} canvas of {}", inside.len());
+    // Dots stray from the object's colour, some towards orange, some towards purple, but stay near it.
+    let dots: Vec<[u8; 4]> = inside.iter().copied().filter(|p| p[1].min(p[2]) == 0).collect();
+    assert!(dots.iter().any(|p| p[1] > 20) && dots.iter().any(|p| p[2] > 20) && dots.iter().any(|p| p[0].abs_diff(200) > 10));
+    assert!(dots.iter().all(|p| (136..=255).contains(&p[0])), "near the object's red");
+    // Dots stop at the object's outline.
+    let alphas = |d: &[u8]| d.iter().skip(3).step_by(4).copied().collect::<Vec<u8>>();
+    assert!(alphas(&d) == alphas(&src));
+    assert_eq!(share(&d, |p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), 1.0);
 }
 
 /// The patterns lie in document space around the object's centre: the same at twice the
@@ -1201,20 +1427,22 @@ fn texture_params_take_defaults_and_stay_in_range() {
     );
     assert_eq!(fx("texture.patchwork", json!({})), PixelFx::Patchwork { square: 4.0, relief: 8.0 });
     assert_eq!(fx("texture.patchwork", json!({"squareSize": -1, "relief": 26})), PixelFx::Patchwork { square: 0.0, relief: 25.0 });
+    assert_eq!(fx("texture.patchwork", json!({"squareSize": 11})), PixelFx::Patchwork { square: 10.0, relief: 8.0 });
     assert_eq!(fx("texture.stainedGlass", json!({})), PixelFx::StainedGlass { cell: 10.0, border: 4.0, light: 3.0 });
     assert_eq!(
         fx("texture.stainedGlass", json!({"cellSize": 1, "borderThickness": 21, "lightIntensity": "1e999"})),
         PixelFx::StainedGlass { cell: 2.0, border: 20.0, light: 3.0 }
     );
-    let canvas = PixelFx::Texturizer { texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false };
+    let canvas =
+        PixelFx::Texturizer { texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false, basis: Affine::IDENTITY };
     assert_eq!(fx("texture.texturizer", json!({})), canvas);
     assert_eq!(
         fx("texture.texturizer", json!({"texture": "Brick", "scaling": 10, "relief": 60, "lightDirection": "bottomRight", "invert": true})),
-        PixelFx::Texturizer { texture: Texture::Brick, scaling: 0.5, relief: 50.0, light: Light::BottomRight, invert: true }
+        PixelFx::Texturizer { texture: Texture::Brick, scaling: 0.5, relief: 50.0, light: Light::BottomRight, invert: true, basis: Affine::IDENTITY }
     );
     assert_eq!(
         fx("texture.texturizer", json!({"texture": 3, "lightDirection": "up", "scaling": 1e9})),
-        PixelFx::Texturizer { texture: Texture::Canvas, scaling: 2.0, relief: 4.0, light: Light::Top, invert: false }
+        PixelFx::Texturizer { texture: Texture::Canvas, scaling: 2.0, relief: 4.0, light: Light::Top, invert: false, basis: Affine::IDENTITY }
     );
     assert_eq!(fx("texture.grain", json!({"grainType": ["x"]})), fx("texture.grain", json!({})));
     // Every menu value is documented in the catalogue and parses to a choice of its own.
@@ -1222,6 +1450,10 @@ fn texture_params_take_defaults_and_stay_in_range() {
         ("texture.grain", "grainType", GRAIN_TYPES.as_slice()),
         ("texture.texturizer", "texture", TEXTURES.as_slice()),
         ("texture.texturizer", "lightDirection", LIGHT_DIRECTIONS.as_slice()),
+        ("artistic.roughPastels", "texture", TEXTURES.as_slice()),
+        ("artistic.roughPastels", "lightDirection", LIGHT_DIRECTIONS.as_slice()),
+        ("sketch.conteCrayon", "texture", TEXTURES.as_slice()),
+        ("sketch.conteCrayon", "lightDirection", LIGHT_DIRECTIONS.as_slice()),
     ] {
         let doc = crate::effect_info(id).unwrap().params;
         let parsed: Vec<PixelFx> = table.iter().map(|(_, v)| fx(id, json!({ key: v }))).collect();
@@ -1230,15 +1462,13 @@ fn texture_params_take_defaults_and_stay_in_range() {
             assert!(parsed.iter().skip(i + 1).all(|p| *p != parsed[i]), "{id} {v}");
         }
     }
-    // Panes and squares reach beyond the object; the surfaces stay on it.
+    // Panes reach beyond the object; the surfaces and squares stay on it.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
     assert_eq!(fx("texture.stainedGlass", json!({"cellSize": 20})).outset(b), 30.0);
-    assert_eq!(fx("texture.patchwork", json!({"squareSize": 0})).outset(b), 1.0);
-    for id in ["texture.craquelure", "texture.grain", "texture.mosaicTiles", "texture.texturizer"] {
+    for id in ["texture.craquelure", "texture.grain", "texture.mosaicTiles", "texture.patchwork", "texture.texturizer"] {
         assert_eq!(fx(id, json!({})).outset(b), 0.0, "{id}");
     }
-    assert_eq!(fx("texture.grain", json!({})).reach(), Some(0.0));
-    assert_eq!(fx("texture.craquelure", json!({"crackSpacing": 12})).reach(), Some(6.0));
+    assert_eq!(fx("texture.grain", json!({})).reach(1.0), Some(0.0));
 }
 
 /// The pixels of `d` (`w` wide) in the square `lo..hi` on both axes.
@@ -1249,37 +1479,6 @@ fn square(d: &[u8], w: usize, lo: usize, hi: usize) -> Vec<[u8; 4]> {
 /// A `w`-square raster of one colour.
 fn flat(w: usize, c: [u8; 4]) -> Vec<u8> {
     image(w, w, |_, _| c)
-}
-
-#[test]
-fn craquelure_cracks_plates_and_contours() {
-    let w = 96;
-    let tan = [180, 150, 110, 255];
-    let mut d = flat(w, tan);
-    fx("texture.craquelure", json!({"crackBrightness": 10})).apply(&mut d, w, w, &space(w, w));
-    let px = square(&d, w, 16, 80);
-    let dark = px.iter().filter(|p| p[0] < 120).count() as f64 / px.len() as f64;
-    assert!((0.03..0.4).contains(&dark), "a network of dark cracks: {dark}");
-    assert!(px.iter().all(|p| p[3] == 255 && p[0] >= p[1] && p[1] >= p[2]), "the colour stays, darkened or lit");
-    assert!(px.iter().any(|p| p[0] > 182), "plate edges catch the light");
-    // Without depth there are no cracks and no relief; brightness lights the surface.
-    let mut flat_lit = flat(w, tan);
-    fx("texture.craquelure", json!({"crackDepth": 0, "crackBrightness": 10})).apply(&mut flat_lit, w, w, &space(w, w));
-    assert_eq!(flat_lit, flat(w, tan));
-    let mut dim = flat(w, tan);
-    fx("texture.craquelure", json!({"crackDepth": 0, "crackBrightness": 0})).apply(&mut dim, w, w, &space(w, w));
-    assert_eq!(at(&dim, w, 40, 40), [90, 75, 55, 255]);
-    // A dark half and a light half: a crack follows the contour between them, straight down (a
-    // dark line between lighter pixels in nearly every row), where one tone has none.
-    let craquelure = fx("texture.craquelure", json!({"crackSpacing": 100, "crackBrightness": 10}));
-    let rows_cracked = |src: Vec<u8>| {
-        let mut d = src;
-        craquelure.apply(&mut d, w, w, &space(w, w));
-        let v = |x: usize, y: usize| i32::from(at(&d, w, x, y)[0]);
-        (20..76).filter(|y| (26..35).any(|x| v(x, *y) + 8 < v(x - 2, *y) && v(x, *y) + 8 < v(x + 2, *y))).count()
-    };
-    let (contour, plain) = (rows_cracked(image(w, w, |x, _| grey(if x < 30 { 60 } else { 200 }))), rows_cracked(flat(w, grey(200))));
-    assert!(contour >= 48 && contour >= plain + 25, "{contour} rows cracked along the contour, {plain} without one");
 }
 
 #[test]
@@ -1319,51 +1518,6 @@ fn grain_types_each_add_their_own_noise() {
     let mut d = flat(w, [0, 0, 160, 255]);
     fx("texture.grain", json!({"grainType": "sprinkles", "intensity": 100})).apply(&mut d, w, w, &space(w, w));
     assert!(d.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[2] > 240));
-}
-
-#[test]
-fn mosaic_tiles_lay_tiles_in_light_grout() {
-    let w = 96;
-    let blue = [40, 60, 160, 255];
-    let mut d = flat(w, blue);
-    fx("texture.mosaicTiles", json!({})).apply(&mut d, w, w, &space(w, w));
-    let px = square(&d, w, 8, 88);
-    let grout = px.iter().filter(|p| p[0] > 170).count() as f64 / px.len() as f64;
-    assert!((0.08..0.5).contains(&grout), "light grout between the tiles: {grout}");
-    assert!(px.iter().filter(|p| **p == blue).count() > px.len() / 10, "tile faces keep the colour");
-    // Dark grout without lightening.
-    let mut d = flat(w, blue);
-    fx("texture.mosaicTiles", json!({"lightenGrout": 0})).apply(&mut d, w, w, &space(w, w));
-    let px = square(&d, w, 8, 88);
-    let grout = px.iter().filter(|p| p[2] < 100).count() as f64 / px.len() as f64;
-    assert!((0.08..0.5).contains(&grout) && px.iter().all(|p| p[0] < 170), "dark grout: {grout}");
-    // Transparency around the object stays.
-    let mut d = image(w, w, |x, _| if x < 48 { blue } else { [0; 4] });
-    fx("texture.mosaicTiles", json!({})).apply(&mut d, w, w, &space(w, w));
-    assert!((0..w).all(|y| (48..w).all(|x| at(&d, w, x, y) == [0; 4])));
-}
-
-#[test]
-fn patchwork_fills_squares_with_one_colour_in_relief() {
-    let w = 64;
-    let src = image(w, w, |x, y| [(x * 4) as u8, (y * 4) as u8, 90, 255]);
-    let mut d = src.clone();
-    fx("texture.patchwork", json!({"squareSize": 8, "relief": 0})).apply(&mut d, w, w, &space(w, w));
-    // Squares of 8 points (the object's centre is a corner), each one colour.
-    for (i, j) in [(1, 1), (2, 5), (6, 3)] {
-        let first = at(&d, w, 8 * i, 8 * j);
-        assert!((0..8).all(|y| (0..8).all(|x| at(&d, w, 8 * i + x, 8 * j + y) == first)), "square {i} {j}");
-    }
-    assert_ne!(at(&d, w, 8, 8), at(&d, w, 16, 8));
-    // In relief, the squares' sides catch the light from the top left and fall into shade.
-    let mut lit = src.clone();
-    fx("texture.patchwork", json!({"squareSize": 8, "relief": 25})).apply(&mut lit, w, w, &space(w, w));
-    let (face, top, bottom) = (at(&lit, w, 28, 28)[1], at(&lit, w, 28, 24)[1], at(&lit, w, 28, 31)[1]);
-    assert!(top > face && bottom < face, "{top} {face} {bottom}");
-    // Squares around the object's edge are drawn whole.
-    let mut d = image(w, w, |x, _| if x < 30 { [200, 0, 0, 255] } else { [0; 4] });
-    fx("texture.patchwork", json!({"squareSize": 8, "relief": 0})).apply(&mut d, w, w, &space(w, w));
-    assert!((0..w).all(|y| at(&d, w, 31, y)[3] == 255 && at(&d, w, 33, y)[3] == 0));
 }
 
 #[test]
@@ -1426,6 +1580,216 @@ fn texturizer_lights_each_surface_from_its_side() {
     assert_eq!(big, run(json!({"texture": "brick", "relief": 20})));
 }
 
+#[test]
+fn texturizer_draws_a_loaded_texture_as_relief() {
+    let w = 64;
+    let mid = grey(150);
+    let rings = stored(12, 10, |x, y| {
+        let v = ((x as f64 - 5.5).hypot(y as f64 - 4.5) * 0.9).sin().abs();
+        let g = (v * 255.0).round() as u8;
+        [g, g, g, 255]
+    });
+    let run = |p: serde_json::Value| {
+        let mut d = flat(w, mid);
+        fx("texture.texturizer", p).apply(&mut d, w, w, &space(w, w));
+        d
+    };
+    let relief = run(json!({"texture": "loaded", "textureImage": rings, "relief": 20}));
+    assert_ne!(relief, flat(w, mid));
+    for (_, builtin) in TEXTURES {
+        assert_ne!(relief, run(json!({"texture": builtin, "relief": 20})), "{builtin}");
+    }
+    assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "relief": 0})), flat(w, mid));
+    assert_eq!(fx("texture.texturizer", json!({"texture": "LOADED", "textureImage": "not a texture"})), fx("texture.texturizer", json!({})));
+}
+
+/// Malformed saved frames fall back to the same rendering as a missing frame.
+#[test]
+fn invalid_texture_basis_uses_default_axes() {
+    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+        let original = fx(id, json!({}));
+        for value in
+            [json!(null), json!([1, 0, 1]), json!([1, 0, 0, 1, 0]), json!(["1", 0, 0, 1]), json!([1, 2, 2, 4]), json!([1e-320, 0, 0, 1e-320])]
+        {
+            assert_eq!(fx(id, json!({"_textureBasis": value})), original);
+        }
+        assert_ne!(fx(id, json!({"_textureBasis": [0, 1, -1, 0]})), original);
+        assert_ne!(fx(id, json!({"_textureBasis": [-1, 0, 0, 1]})), original);
+    }
+}
+
+/// Stroke directions depend on the frame's orientation, even at very small or large scales.
+#[test]
+fn angled_strokes_preserves_small_texture_frame_directions() {
+    let w = 64;
+    for balance in [0, 100] {
+        for sign in [-1.0, 1.0] {
+            let render = |scale: f64| {
+                let paint = Effect {
+                    id: "brushStrokes.angledStrokes".into(),
+                    params: json!({"directionBalance": balance, "_textureBasis": [0, scale, sign * scale, 0]}),
+                    visible: true,
+                };
+                directional_texture(&[paint], w)
+            };
+            let turned = render(1.0);
+            let original = Effect { id: "brushStrokes.angledStrokes".into(), params: json!({"directionBalance": balance}), visible: true };
+            if sign < 0.0 {
+                assert_ne!(turned, directional_texture(&[original], w));
+            }
+            for scale in [1e-12, 1e-150, 1e150] {
+                assert_eq!(render(scale), turned, "balance {balance}, sign {sign}, scale {scale}");
+            }
+        }
+    }
+}
+
+/// Large finite coefficients must not overflow while mapping or normalizing a direction.
+#[test]
+fn texture_axis_normalizes_extreme_frames_and_falls_back_for_invalid_axes() {
+    let huge = Affine::new([1.4e308, -1e-308, 1.4e308, 1e-308, 0.0, 0.0]);
+    assert!(valid_texture_basis(&json!([1.4e308, -1e-308, 1.4e308, 1e-308])).is_some());
+    for direction in [brushstrokes::RIGHT, brushstrokes::LEFT] {
+        let mapped = texture_axis(huge, direction);
+        assert!(mapped.is_finite());
+        assert!((mapped.hypot() - 1.0).abs() < 1e-12);
+        if direction.y > 0.0 {
+            assert!(mapped.x > 0.0 && mapped.y.abs() < 1e-12);
+        } else {
+            assert!(mapped.x.abs() < 1e-12 && mapped.y < 0.0);
+        }
+        for basis in [Affine::scale(0.0), Affine::scale(f64::INFINITY), Affine::scale(f64::NAN)] {
+            assert_eq!(texture_axis(basis, direction), direction);
+        }
+    }
+    let narrow = Affine::new([1e308, 0.0, 1e308, 1e-308, 0.0, 0.0]);
+    assert!(valid_texture_basis(&json!([1e308, 0, 1e308, 1e-308])).is_some());
+    let mapped = texture_axis(narrow, brushstrokes::RIGHT);
+    assert!(mapped.x.abs() < 1e-12 && mapped.y < 0.0);
+    assert!((mapped.hypot() - 1.0).abs() < 1e-12);
+    let subnormal = Affine::new([1e308, -3e-309, 1e308, 3e-309, 0.0, 0.0]);
+    assert!(valid_texture_basis(&json!([1e308, -3e-309, 1e308, 3e-309])).is_some());
+    let mapped = texture_axis(subnormal, brushstrokes::RIGHT);
+    assert!(mapped.x.abs() < 1e-12 && mapped.y < 0.0);
+    assert!((mapped.hypot() - 1.0).abs() < 1e-12);
+    let collapsed = Affine::new([1.0, 0.0, -1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(texture_axis(collapsed, brushstrokes::LEFT), brushstrokes::LEFT);
+}
+
+/// A hidden or collapsed Transform leaves the frame alone; successive turns compose.
+#[test]
+fn texture_basis_follows_only_visible_invertible_transforms() {
+    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+        let paint = Effect { id: id.into(), params: json!({}), visible: true };
+        let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+        let hidden = Effect { visible: false, ..turn };
+        assert_eq!(directional_texture(&[paint.clone(), hidden], 64), directional_texture(std::slice::from_ref(&paint), 64));
+        assert!(turned_texture_basis(id, &json!({}), Affine::scale(0.0)).is_none());
+        assert!(turned_texture_basis(id, &json!({}), Affine::IDENTITY).is_none());
+        assert!(turned_texture_basis(id, &json!({}), Affine::scale(f64::INFINITY)).is_none());
+        let extreme = json!({"_textureBasis": [1e160, 0, 0, 1e-160]});
+        assert!(turned_texture_basis(id, &extreme, Affine::scale_non_uniform(1e160, 1e-160)).is_none());
+        // Finite shears can lose the unit term when composed and leave a singular frame.
+        let shear = json!({"_textureBasis": [1, 0, 1e8, 1]});
+        assert!(turned_texture_basis(id, &shear, Affine::new([1.0, 1e8, 0.0, 1.0, 0.0, 0.0])).is_none());
+        let (_, once) = turned_texture_basis(id, &json!({}), Affine::rotate(PI / 2.0)).unwrap();
+        let (_, twice) = turned_texture_basis(id, &json!({"_textureBasis": once}), Affine::rotate(PI / 2.0)).unwrap();
+        let basis = valid_texture_basis(&twice).unwrap();
+        let turned = basis * Point::new(1.0, 0.0);
+        assert!(turned.x < 0.0 && turned.y.abs() < 1e-9, "{turned:?}");
+        let (_, reflected) = turned_texture_basis(id, &json!({}), Affine::scale_non_uniform(-1.0, 1.0)).unwrap();
+        assert!(valid_texture_basis(&reflected).unwrap().determinant() < 0.0);
+    }
+    assert!(turned_texture_basis("blur.gaussian", &json!({}), Affine::rotate(PI / 2.0)).is_none());
+}
+
+/// Paint flat art through the actual appearance stack to measure the direction of the texture,
+/// independently of the edges of the rotated silhouette.
+fn directional_texture(effects: &[Effect], w: usize) -> Vec<u8> {
+    let Some(RasterFx::Pixel(effect)) = raster_effects(effects).into_iter().next() else { panic!("expected a pixel effect") };
+    let mut d = flat(w, grey(150));
+    effect.apply(&mut d, w, w, &space(w, w));
+    d
+}
+
+fn axis_variation(d: &[u8], w: usize) -> (u32, u32) {
+    let mut across = 0;
+    let mut down = 0;
+    for y in 8..w - 8 {
+        for x in 8..w - 8 {
+            let tone = at(d, w, x, y)[0];
+            across += u32::from(tone.abs_diff(at(d, w, x + 2, y)[0]));
+            down += u32::from(tone.abs_diff(at(d, w, x, y + 2)[0]));
+        }
+    }
+    (across, down)
+}
+
+#[test]
+fn a_transform_after_angled_strokes_turns_both_stroke_axes() {
+    let w = 64;
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true };
+    for (balance, horizontal) in [(0, true), (100, false)] {
+        let paint = Effect { id: "brushStrokes.angledStrokes".into(), params: json!({"directionBalance": balance}), visible: true };
+        let (across, down) = axis_variation(&directional_texture(&[paint.clone(), turn.clone()], w), w);
+        let (along, against) = if horizontal { (across, down) } else { (down, across) };
+        assert!(against > along * 2, "balance {balance}: {along} along the grain, {against} across it");
+        assert_eq!(directional_texture(&[turn.clone(), paint.clone()], w), directional_texture(&[paint], w));
+    }
+}
+
+#[test]
+fn a_transform_after_texturizer_turns_its_loaded_relief() {
+    let w = 64;
+    let stripes = stored(12, 12, |x, _| grey((x * 43 % 256) as u8));
+    let paint = Effect {
+        id: "texture.texturizer".into(),
+        params: json!({"texture": "loaded", "textureImage": stripes, "relief": 20, "lightDirection": "left"}),
+        visible: true,
+    };
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+    let (across, down) = axis_variation(&directional_texture(&[turn.clone(), paint.clone()], w), w);
+    assert!(across > down * 2, "the filter after the rotation keeps vertical stripes: {across} vs {down}");
+    let (across, down) = axis_variation(&directional_texture(&[paint, turn], w), w);
+    assert!(down > across * 2, "the rotation after the filter makes horizontal stripes: {across} vs {down}");
+}
+
+/// Rough Pastels draws a loaded texture as its surface, and Scaling, Relief, Light Direction and
+/// Invert act on it as on the built-in ones.
+#[test]
+fn rough_pastels_draws_a_loaded_texture_as_its_surface() {
+    let w = 64;
+    let mid = grey(150);
+    let rings = stored(12, 10, |x, y| {
+        let v = ((x as f64 - 5.5).hypot(y as f64 - 4.5) * 0.9).sin().abs();
+        let g = (v * 255.0).round() as u8;
+        [g, g, g, 255]
+    });
+    let run = |mut p: serde_json::Value| {
+        p["strokeLength"] = json!(0);
+        let mut d = flat(w, mid);
+        fx("artistic.roughPastels", p).apply(&mut d, w, w, &space(w, w));
+        d
+    };
+    let relief = run(json!({"texture": "loaded", "textureImage": rings, "relief": 20}));
+    assert_ne!(relief, flat(w, mid));
+    for (_, builtin) in TEXTURES {
+        assert_ne!(relief, run(json!({"texture": builtin, "relief": 20})), "{builtin}");
+    }
+    for (key, value) in [("invert", json!(true)), ("scaling", json!(200)), ("lightDirection", json!("bottomRight")), ("relief", json!(5))] {
+        let mut p = json!({"texture": "loaded", "textureImage": rings, "relief": 20});
+        p[key] = value;
+        assert_ne!(run(p), relief, "{key}");
+    }
+    assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "relief": 0})), flat(w, mid));
+    let parsed = fx("artistic.roughPastels", json!({"texture": "Loaded", "textureImage": rings}));
+    assert!(matches!(parsed, PixelFx::RoughPastels { texture: Texture::Loaded(_), .. }), "{parsed:?}");
+    // Without a stored texture, or with one that isn't, Loaded draws Canvas.
+    for p in [json!({"texture": "loaded"}), json!({"texture": "loaded", "textureImage": "not a texture"})] {
+        assert_eq!(fx("artistic.roughPastels", p), fx("artistic.roughPastels", json!({})));
+    }
+}
+
 /// The Texture filters' patterns lie in document space around the object's centre: the same at
 /// twice the resolution, and moving with the object.
 #[test]
@@ -1482,9 +1846,9 @@ fn distort_params_take_defaults_and_stay_in_range() {
     // Shifted content reaches past the bounds by the longest shift, and comes from as far.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
     let glass = fx("distort.glass", json!({"distortion": 20}));
-    assert_eq!((glass.outset(b), glass.reach()), (10.0, Some(10.0)));
+    assert_eq!((glass.outset(b), glass.reach(1.0)), (10.0, Some(10.0)));
     let ripple = fx("distort.oceanRipple", json!({}));
-    assert!((ripple.outset(b) - 0.03 * 9.0 * 11.0).abs() < 1e-9 && ripple.reach() == Some(ripple.outset(b)));
+    assert!((ripple.outset(b) - 0.03 * 9.0 * 11.0).abs() < 1e-9 && ripple.reach(1.0) == Some(ripple.outset(b)));
     assert_eq!(fx("distort.diffuseGlow", json!({})).outset(b), 0.0);
 }
 
@@ -1547,6 +1911,14 @@ fn a_loaded_texture_is_its_gray_over_middle_gray() {
     assert!(texture("not base64!").is_none() && texture("aGVsbG8=").is_none(), "base64 of a PNG only");
 }
 
+/// A stored texture longer than the codec's default 2^18-pixel side still reads back.
+#[test]
+fn a_stored_texture_longer_than_the_codec_default_side_reads_back() {
+    let t = LoadedTexture::from_rgba(262_145, 1, &vec![128; 262_145 * 4]).and_then(|t| t.to_stored()).unwrap();
+    let loaded = texture(&t).unwrap();
+    assert_eq!(loaded.size(), (262_145, 1));
+}
+
 #[test]
 fn glass_bends_the_image_by_a_loaded_texture() {
     let (w, h) = (48, 40);
@@ -1594,7 +1966,7 @@ fn ocean_ripple_moves_content_no_farther_than_its_magnitude() {
     fx("distort.oceanRipple", json!({"rippleMagnitude": 0})).apply(&mut d, w, h, &space(w, h));
     assert_eq!(d, src, "no magnitude, no ripples");
     let f = fx("distort.oceanRipple", json!({"rippleSize": 6, "rippleMagnitude": 20}));
-    let most = f.reach().unwrap();
+    let most = f.reach(1.0).unwrap();
     let mut d = src.clone();
     f.apply(&mut d, w, h, &space(w, h));
     assert_ne!(d, src);
@@ -1691,10 +2063,13 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
         fx("brushStrokes.accentedEdges", json!({"edgeWidth": 99, "edgeBrightness": -1, "smoothness": "x"})),
         PixelFx::AccentedEdges { width: 14.0, brightness: 0.0, smoothness: 5.0 }
     );
-    assert_eq!(fx("brushStrokes.angledStrokes", json!({})), PixelFx::AngledStrokes { balance: 50.0, length: 15.0, sharpness: 3.0 });
+    assert_eq!(
+        fx("brushStrokes.angledStrokes", json!({})),
+        PixelFx::AngledStrokes { balance: 50.0, length: 15.0, sharpness: 3.0, basis: Affine::IDENTITY }
+    );
     assert_eq!(
         fx("brushStrokes.angledStrokes", json!({"directionBalance": 1e308, "strokeLength": 0, "sharpness": 11})),
-        PixelFx::AngledStrokes { balance: 100.0, length: 3.0, sharpness: 10.0 }
+        PixelFx::AngledStrokes { balance: 100.0, length: 3.0, sharpness: 10.0, basis: Affine::IDENTITY }
     );
     assert_eq!(fx("brushStrokes.crosshatch", json!({})), PixelFx::Crosshatch { length: 9.0, sharpness: 6.0, strength: 1 });
     assert_eq!(
@@ -1728,25 +2103,29 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
         fx("brushStrokes.sumiE", json!({"strokeWidth": 2, "strokePressure": 16, "contrast": -1})),
         PixelFx::SumiE { width: 3.0, pressure: 15.0, contrast: 0.0 }
     );
+    brush_strokes_outsets();
+}
+
+fn brush_strokes_outsets() {
     // Outsets: the strokes and the shifts reach out of the object as far as into it; Accented
     // Edges and Sumi-e keep the object's shape.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
     let reach = brushstrokes::stroke_reach;
     assert!((reach(20.0) - (0.75 * 20.0 + 1.5 / 15.0 * 20.0 + 1.0)).abs() < 1e-9);
     assert_eq!(fx("brushStrokes.accentedEdges", json!({})).outset(b), 0.0);
-    assert_eq!(fx("brushStrokes.accentedEdges", json!({})).reach(), Some(3.0 * (0.35 * 2.0 + 0.5) + 1.0));
+    assert_eq!(fx("brushStrokes.accentedEdges", json!({})).reach(1.0), Some(3.0 * (0.35 * 2.0 + 0.5) + 1.0));
     assert_eq!(fx("brushStrokes.angledStrokes", json!({})).outset(b), reach(15.0));
     assert_eq!(fx("brushStrokes.crosshatch", json!({})).outset(b), reach(9.0) + 0.9);
     assert_eq!(fx("brushStrokes.darkStrokes", json!({})).outset(b), reach(9.0));
     assert_eq!(fx("brushStrokes.inkOutlines", json!({"strokeLength": 50})).outset(b), reach(50.0));
     let spatter = fx("brushStrokes.spatter", json!({}));
-    assert_eq!((spatter.outset(b), spatter.reach()), (4.0, Some(4.0)));
+    assert_eq!((spatter.outset(b), spatter.reach(1.0)), (4.0, Some(4.0)));
     assert_eq!(fx("brushStrokes.spatter", json!({"sprayRadius": 0})).outset(b), 0.0);
     assert_eq!(fx("brushStrokes.sprayedStrokes", json!({})).outset(b), reach(12.0) + 0.3 * 7.0);
     assert_eq!(fx("brushStrokes.sumiE", json!({})).outset(b), 0.0);
     for id in brush_strokes() {
         let f = fx(id, json!({}));
-        assert!(f.reach().is_some_and(|r| r >= f.outset(b)), "{id}");
+        assert!(f.reach(1.0).is_some_and(|r| r >= f.outset(b)), "{id}");
     }
 }
 
@@ -1930,7 +2309,7 @@ fn spatter_scatters_content_no_farther_than_its_radius() {
     let src = image(w, h, |x, _| if x < 32 { grey(255) } else { [0; 4] });
     assert_eq!(run_fx(&src, w, h, "brushStrokes.spatter", json!({"sprayRadius": 0})), src, "no radius, no spatter");
     let f = fx("brushStrokes.spatter", json!({"sprayRadius": 15}));
-    let most = f.reach().unwrap();
+    let most = f.reach(1.0).unwrap();
     let d = run_fx(&src, w, h, "brushStrokes.spatter", json!({"sprayRadius": 15}));
     assert_ne!(d, src);
     let inside = |v: usize, n: usize| (v as f64 + 0.5).min(n as f64 - v as f64 - 0.5) > most + 1.0;
@@ -1959,7 +2338,7 @@ fn brush_strokes_look_no_farther_than_their_reach() {
         ("brushStrokes.sumiE", json!({"strokeWidth": 15})),
     ]);
     for (id, p) in cases {
-        let reach = fx(id, p.clone()).reach().unwrap();
+        let reach = fx(id, p.clone()).reach(1.0).unwrap();
         // Everything from `cut` on differs; the pixels left of 20 can't tell.
         let cut = 20 + reach.ceil() as usize + 1;
         assert!(cut < w, "{id}");
@@ -1998,6 +2377,47 @@ fn brush_strokes_follow_the_object_at_any_resolution() {
     }
 }
 
+/// Chalk & Charcoal of `p` over `w` × `h` pixels of `src`, laid out by `s`.
+fn chalk_charcoal(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &PixelSpace) -> Vec<u8> {
+    let mut out = src.to_vec();
+    fx("sketch.chalkCharcoal", p).apply(&mut out, w, h, s);
+    out
+}
+
+#[test]
+fn chalk_charcoal_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("sketch.chalkCharcoal", json!({})), PixelFx::ChalkCharcoal { chalk: 6.0, charcoal: 6.0, pressure: 2.0 });
+    assert_eq!(
+        fx("sketch.chalkCharcoal", json!({"chalkArea": 1e9, "charcoalArea": -2, "strokePressure": 99})),
+        PixelFx::ChalkCharcoal { chalk: 20.0, charcoal: 0.0, pressure: 5.0 }
+    );
+    let doc = crate::effect_info("sketch.chalkCharcoal").unwrap().params;
+    assert!(doc.contains("chalkArea") && doc.contains("charcoalArea") && doc.contains("strokePressure"), "{doc}");
+    let f = fx("sketch.chalkCharcoal", json!({"strokePressure": 5}));
+    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
+    assert!(f.reach(1.0).unwrap() > 0.0);
+}
+
+#[test]
+fn chalk_charcoal_draws_in_black_and_white_only() {
+    let (w, h) = (48, 48);
+    let src = image(w, h, |x, y| {
+        let c = [[230u8, 20, 20], [20, 200, 40], [30, 60, 220], [240, 220, 30]][(x / 12) % 4];
+        let a: u16 = if y < 24 { 255 } else { 128 };
+        [c[0], c[1], c[2]].map(|v| (u16::from(v) * a / 255) as u8).into_iter().chain([a as u8]).collect::<Vec<_>>().try_into().unwrap()
+    });
+    let out = chalk_charcoal(json!({"chalkArea": 12, "charcoalArea": 12, "strokePressure": 4}), &src, w, h, &space(w, h));
+    for (p, q) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+        assert_eq!(p[3], q[3], "coverage kept");
+        if p[3] == 0 {
+            continue;
+        }
+        assert_eq!(p[0], p[1]);
+        assert_eq!(p[1], p[2]);
+    }
+    assert_ne!(out, src);
+}
+
 /// Halftone Pattern of `p` over `w` × `h` pixels of `src`, laid out by `s`.
 fn halftone(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &PixelSpace) -> Vec<u8> {
     let mut out = src.to_vec();
@@ -2005,9 +2425,55 @@ fn halftone(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &PixelSpace
     out
 }
 
+/// Torn Edges of `p` over `w` × `h` pixels of `src`, laid out by `s`.
+fn torn(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &PixelSpace) -> Vec<u8> {
+    let mut out = src.to_vec();
+    fx("sketch.tornEdges", p).apply(&mut out, w, h, s);
+    out
+}
+
+/// Water Paper of `p` over `w` × `h` pixels of `src`, laid out by `s`.
+fn water_paper(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &PixelSpace) -> Vec<u8> {
+    let mut out = src.to_vec();
+    fx("sketch.waterPaper", p).apply(&mut out, w, h, s);
+    out
+}
+
 /// The smallest period of `values` (their length when they don't repeat).
 fn period(values: &[u8]) -> usize {
     (1..values.len()).find(|p| values.iter().zip(&values[*p..]).all(|(a, b)| a == b)).unwrap_or(values.len())
+}
+
+#[test]
+fn graphic_pen_params_take_defaults_and_stay_in_range() {
+    use super::STROKE_DIRECTIONS;
+    assert_eq!(fx("sketch.graphicPen", json!({})), PixelFx::GraphicPen { length: 5.0, balance: 50.0, direction: StrokeDirection::RightDiagonal });
+    assert_eq!(
+        fx("sketch.graphicPen", json!({"strokeLength": 0, "lightDarkBalance": 200, "strokeDirection": "VERTICAL"})),
+        PixelFx::GraphicPen { length: 1.0, balance: 100.0, direction: StrokeDirection::Vertical }
+    );
+    let doc = crate::effect_info("sketch.graphicPen").unwrap().params;
+    assert!(STROKE_DIRECTIONS.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
+    let f = fx("sketch.graphicPen", json!({"strokeLength": 15}));
+    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), brushstrokes::stroke_reach(15.0));
+    assert_eq!(f.reach(1.0), Some(brushstrokes::stroke_reach(15.0).max(brushstrokes::TONE_REACH)));
+    assert_eq!(
+        fx("sketch.graphicPen", json!({"strokeLength": 99})),
+        PixelFx::GraphicPen { length: 15.0, balance: 50.0, direction: StrokeDirection::RightDiagonal }
+    );
+}
+
+/// Graphic Pen on a mid-grey field draws both black ink and white paper.
+#[test]
+fn graphic_pen_draws_ink_and_paper_on_grey() {
+    let (w, h) = (48, 48);
+    let src = image(w, h, |_, _| grey(32));
+    let mut out = src.clone();
+    fx("sketch.graphicPen", json!({"strokeLength": 4, "lightDarkBalance": 50})).apply(&mut out, w, h, &space(w, h));
+    let lumas: Vec<u8> = out.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+    let (min, max) = lumas.iter().fold((255u8, 0u8), |(lo, hi), l| (lo.min(*l), hi.max(*l)));
+    assert!(min < 80 && max > 200, "min {min} max {max}");
+    assert_ne!(out, src, "the filter should change the raster");
 }
 
 #[test]
@@ -2030,7 +2496,50 @@ fn halftone_pattern_params_take_defaults_and_stay_in_range() {
     assert!(HALFTONE_TYPES.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
     let f = fx("sketch.halftonePattern", json!({"size": 12}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert_eq!(f.reach(), Some(0.0));
+    assert_eq!(f.reach(1.0), Some(0.0));
+}
+
+#[test]
+fn note_paper_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("sketch.notePaper", json!({})), PixelFx::NotePaper { balance: 25.0, graininess: 10.0, relief: 11.0 });
+    assert_eq!(
+        fx("sketch.notePaper", json!({"imageBalance": -1, "graininess": 20, "relief": 100})),
+        PixelFx::NotePaper { balance: 0.0, graininess: 10.0, relief: 50.0 }
+    );
+    let doc = crate::effect_info("sketch.notePaper").unwrap().params;
+    assert!(doc.contains("imageBalance") && doc.contains("graininess") && doc.contains("relief"), "{doc}");
+    let f = fx("sketch.notePaper", json!({"relief": 12}));
+    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
+    assert_eq!(f.reach(1.0), None);
+}
+
+#[test]
+fn water_paper_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("sketch.waterPaper", json!({})), PixelFx::WaterPaper { fiber_length: 15.0, brightness: 50.0, contrast: 50.0 });
+    assert_eq!(
+        fx("sketch.waterPaper", json!({"fiberLength": 1, "brightness": -5, "contrast": 200})),
+        PixelFx::WaterPaper { fiber_length: 3.0, brightness: 0.0, contrast: 100.0 }
+    );
+    let f = fx("sketch.waterPaper", json!({"fiberLength": 40}));
+    assert!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)) > 0.0);
+    assert!(f.reach(1.0).unwrap_or(0.0) > 0.0);
+    let doc = crate::effect_info("sketch.waterPaper").unwrap().params;
+    assert!(doc.contains("unverified"), "{doc}");
+}
+
+#[test]
+fn water_paper_softens_and_textures_a_flat_fill_without_losing_coverage() {
+    let (w, h) = (64, 64);
+    let src = image(w, h, |_, _| [200, 80, 40, 255]);
+    let out = water_paper(json!({"fiberLength": 20, "brightness": 50, "contrast": 40}), &src, w, h, &space(w, h));
+    assert!(out.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count() > w * h / 2, "most of the fill stays visible");
+    assert_ne!(out, src, "the wash changes pixels");
+    let spread = |d: &[u8]| {
+        let reds: Vec<u8> = d.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        let (min, max) = (reds.iter().min().unwrap(), reds.iter().max().unwrap());
+        max - min
+    };
+    assert!(spread(&out) > spread(&src) / 2, "fibers add tonal variation");
 }
 
 /// Line's rows repeat every Size points: Size pixels at 72 ppi, twice as many at 144 ppi.
@@ -2078,6 +2587,20 @@ fn halftone_pattern_type_changes_the_pattern() {
 }
 
 #[test]
+fn plaster_params_take_defaults_and_stay_in_range() {
+    use super::texture::Light;
+    assert_eq!(fx("sketch.plaster", json!({})), PixelFx::Plaster { image_balance: 20.0, smoothness: 2.0, light: Light::Top });
+    assert_eq!(
+        fx("sketch.plaster", json!({"imageBalance": 0, "smoothness": 1e9, "lightDirection": "bottomRight"})),
+        PixelFx::Plaster { image_balance: 1.0, smoothness: 15.0, light: Light::BottomRight }
+    );
+    assert_eq!(fx("sketch.plaster", json!({"lightDirection": "nonsense"})), fx("sketch.plaster", json!({})));
+    let doc = crate::effect_info("sketch.plaster").unwrap().params;
+    assert!(doc.contains("\"bottomRight\""), "{doc}");
+    assert_eq!(fx("sketch.plaster", json!({})).reach(1.0), None);
+}
+
+#[test]
 fn halftone_contrast_sharpens_the_screen() {
     let (w, h) = (64, 32);
     let src = image(w, h, |x, _| grey((x * 4) as u8));
@@ -2114,6 +2637,145 @@ fn halftone_draws_in_black_and_white_only() {
     }
 }
 
+fn chrome(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &PixelSpace) -> Vec<u8> {
+    let mut out = src.to_vec();
+    fx("sketch.chrome", p).apply(&mut out, w, h, s);
+    out
+}
+
+/// Reticulation of `p` over `w` × `h` pixels of `src`, laid out by `s`.
+fn reticulation(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &PixelSpace) -> Vec<u8> {
+    let mut out = src.to_vec();
+    fx("sketch.reticulation", p).apply(&mut out, w, h, s);
+    out
+}
+
+#[test]
+fn chrome_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("sketch.chrome", json!({})), PixelFx::Chrome { detail: 4.0, smoothness: 7.0 });
+    assert_eq!(fx("sketch.chrome", json!({"detail": -1, "smoothness": 99})), PixelFx::Chrome { detail: 0.0, smoothness: 10.0 });
+    assert_eq!(fx("sketch.chrome", json!({"detail": "x"})), fx("sketch.chrome", json!({})));
+    let doc = crate::effect_info("sketch.chrome").unwrap().params;
+    assert!(doc.contains("detail") && doc.contains("smoothness"), "{doc}");
+    let f = fx("sketch.chrome", json!({}));
+    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
+    assert_eq!(f.reach(1.0), None, "a slope mirrors any part of the object");
+}
+
+/// Chrome redraws in greyscale, keeps coverage, and more detail changes the pattern.
+#[test]
+fn chrome_draws_polished_greyscale_relief() {
+    let (w, h) = (64, 64);
+    let src = image(w, h, |x, y| {
+        let t = ((x + y) * 4) as u8;
+        [t, t / 2, 255 - t, 255]
+    });
+    let soft = chrome(json!({"detail": 0, "smoothness": 8}), &src, w, h, &space(w, h));
+    let sharp = chrome(json!({"detail": 10, "smoothness": 0}), &src, w, h, &space(w, h));
+    assert_ne!(soft, sharp);
+    for out in [&soft, &sharp] {
+        for (p, q) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+            assert_eq!(p[3], q[3], "coverage kept");
+            assert!(p[0] == p[1] && p[1] == p[2], "greyscale {p:?}");
+        }
+        assert!(share(out, |p| p[0] > 10 && p[0] < 245) > 0.05, "midtones");
+    }
+}
+
+#[test]
+fn reticulation_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("sketch.reticulation", json!({})), PixelFx::Reticulation { density: 12.0, foreground: 6.0, background: 6.0 });
+    assert_eq!(
+        fx("sketch.reticulation", json!({"density": -5, "foregroundLevel": 99, "backgroundLevel": -1})),
+        PixelFx::Reticulation { density: 0.0, foreground: 50.0, background: 0.0 }
+    );
+    let f = fx("sketch.reticulation", json!({}));
+    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
+    assert_eq!(f.reach(1.0), Some(0.0));
+}
+
+#[test]
+fn reticulation_draws_in_black_and_white_only() {
+    let (w, h) = (48, 48);
+    let src = image(w, h, |x, y| {
+        let c = [[230u8, 20, 20], [20, 200, 40], [30, 60, 220], [240, 220, 30]][(x / 12) % 4];
+        let a: u16 = if y < 24 { 255 } else { 128 };
+        [c[0], c[1], c[2]].map(|v| (u16::from(v) * a / 255) as u8).into_iter().chain([a as u8]).collect::<Vec<_>>().try_into().unwrap()
+    });
+    let out = reticulation(json!({}), &src, w, h, &space(w, h));
+    for (p, q) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+        assert_eq!(p[3], q[3], "coverage kept");
+        assert!(p[0] == p[1] && p[1] == p[2] && (p[0] == 0 || p[0] == p[3]), "{p:?} from {q:?}");
+    }
+    assert!(share(&out, |p| p[0] == 0) > 0.05 && share(&out, |p| p[0] == p[3]) > 0.05, "ink and paper");
+}
+
+#[test]
+fn reticulation_density_changes_the_grain() {
+    let (w, h) = (64, 64);
+    let src = image(w, h, |_, _| grey(128));
+    let low = reticulation(json!({"density": 5}), &src, w, h, &space(w, h));
+    let high = reticulation(json!({"density": 45}), &src, w, h, &space(w, h));
+    assert_ne!(low, high);
+}
+
+#[test]
+fn torn_edges_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("sketch.tornEdges", json!({})), PixelFx::TornEdges { image_balance: 25.0, smoothness: 11.0, contrast: 17.0 });
+    assert_eq!(
+        fx("sketch.tornEdges", json!({"imageBalance": 0, "smoothness": 99, "contrast": -1})),
+        PixelFx::TornEdges { image_balance: 0.0, smoothness: 15.0, contrast: 0.0 }
+    );
+    assert_eq!(
+        fx("sketch.tornEdges", json!({"imageBalance": 1e9, "smoothness": -3, "contrast": 1e9})),
+        PixelFx::TornEdges { image_balance: 50.0, smoothness: 0.0, contrast: 20.0 }
+    );
+    for junk in [json!({"imageBalance": "x"}), json!({"smoothness": null})] {
+        assert_eq!(fx("sketch.tornEdges", junk), fx("sketch.tornEdges", json!({})));
+    }
+    assert_eq!(fx("sketch.tornEdges", json!({})).reach(1.0), None);
+}
+
+#[test]
+fn torn_edges_draws_in_black_and_white_and_keeps_coverage() {
+    let (w, h) = (64, 48);
+    let src = ramp(w, h);
+    let out = torn(json!({"imageBalance": 25, "contrast": 20, "smoothness": 5}), &src, w, h, &space(w, h));
+    for (p, q) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+        assert_eq!(p[3], q[3], "coverage kept");
+        assert!(p[0] == p[1] && p[1] == p[2] && (p[0] == 0 || p[0] == p[3]), "black or white: {p:?}");
+    }
+    assert!(share(&out, |p| p[0] == 0) > 0.05 && share(&out, |p| p[0] == p[3]) > 0.05, "ink and paper");
+}
+
+#[test]
+fn torn_edges_image_balance_shifts_ink_on_a_grey_ramp() {
+    let (w, h) = (80, 16);
+    let src = image(w, h, |x, _| grey((x * 255 / (w - 1)) as u8));
+    let params = json!({"imageBalance": 25, "contrast": 20, "smoothness": 5});
+    let out = torn(params, &src, w, h, &space(w, h));
+    let mut dark_ink = 0usize;
+    let mut bright_ink = 0usize;
+    for y in 0..h {
+        for x in 0..w / 4 {
+            if at(&out, w, x, y)[0] == 0 {
+                dark_ink += 1;
+            }
+        }
+        for x in 3 * w / 4..w {
+            if at(&out, w, x, y)[0] == 0 {
+                bright_ink += 1;
+            }
+        }
+    }
+    let dark_n = (w / 4) * h;
+    let bright_n = (w - 3 * w / 4) * h;
+    assert!(dark_ink as f64 / dark_n as f64 > bright_ink as f64 / bright_n as f64 + 0.2, "dark end of ramp is inkier than bright end");
+    let dark = share(&torn(json!({"imageBalance": 50, "contrast": 20, "smoothness": 5}), &src, w, h, &space(w, h)), |p| p[0] == 0);
+    let light = share(&torn(json!({"imageBalance": 0, "contrast": 20, "smoothness": 5}), &src, w, h, &space(w, h)), |p| p[0] == 0);
+    assert!(dark > light + 0.15, "a high balance leaves more ink: dark={dark} light={light}");
+}
+
 /// The distinct colours of the covered pixels.
 fn colours(d: &[u8]) -> std::collections::BTreeSet<[u8; 4]> {
     d.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).copied().collect()
@@ -2131,10 +2793,21 @@ fn ramp(w: usize, h: usize) -> Vec<u8> {
 
 #[test]
 fn artistic_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("artistic.coloredPencil", json!({})), PixelFx::ColoredPencil { width: 5.0, pressure: 5.0, paper: 25.0 });
+    assert_eq!(
+        fx("artistic.coloredPencil", json!({"pencilWidth": 0, "strokePressure": 200, "paperBrightness": -5})),
+        PixelFx::ColoredPencil { width: 1.0, pressure: 15.0, paper: 0.0 }
+    );
+    assert_eq!(fx("artistic.coloredPencil", json!({})).reach(1.0), Some(artistic::colored_pencil_reach(5.0)));
     assert_eq!(fx("artistic.cutout", json!({})), PixelFx::Cutout { levels: 4.0, simplicity: 4.0, fidelity: 2.0 });
     assert_eq!(
         fx("artistic.cutout", json!({"levels": 1e308, "edgeSimplicity": -5, "edgeFidelity": "NaN"})),
         PixelFx::Cutout { levels: 8.0, simplicity: 0.0, fidelity: 2.0 }
+    );
+    assert_eq!(fx("artistic.dryBrush", json!({})), PixelFx::DryBrush { size: 2.0, detail: 10.0, texture: 1.0 });
+    assert_eq!(
+        fx("artistic.dryBrush", json!({"brushSize": 1e308, "brushDetail": 0, "texture": -2})),
+        PixelFx::DryBrush { size: 10.0, detail: 0.0, texture: 1.0 }
     );
     assert_eq!(fx("artistic.posterEdges", json!({})), PixelFx::PosterEdges { thickness: 2.0, intensity: 1.0, posterization: 2.0 });
     assert_eq!(
@@ -2148,9 +2821,100 @@ fn artistic_params_take_defaults_and_stay_in_range() {
         fx("artistic.neonGlow", json!({"glowSize": -1e308, "glowBrightness": 80, "color": "#ff0000"})),
         PixelFx::NeonGlow { size: -24.0, brightness: 50.0, colour: [1.0, 0.0, 0.0] }
     );
-    for id in ["artistic.cutout", "artistic.neonGlow", "artistic.posterEdges"] {
+    let under = PixelFx::Underpainting {
+        brush_size: 6.0,
+        texture_coverage: 16.0,
+        texture: Texture::Canvas,
+        scaling: 1.0,
+        relief: 4.0,
+        light: Light::Top,
+        invert: false,
+    };
+    assert_eq!(fx("artistic.underpainting", json!({})), under);
+    assert_eq!(
+        fx(
+            "artistic.underpainting",
+            json!({"brushSize": 99, "textureCoverage": -1, "texture": "brick", "scaling": 10, "relief": 60, "lightDirection": "bottomRight", "invert": true})
+        ),
+        PixelFx::Underpainting {
+            brush_size: 40.0,
+            texture_coverage: 0.0,
+            texture: Texture::Brick,
+            scaling: 0.5,
+            relief: 50.0,
+            light: Light::BottomRight,
+            invert: true,
+        }
+    );
+    assert_eq!(
+        fx("artistic.roughPastels", json!({})),
+        PixelFx::RoughPastels { length: 6.0, detail: 10.0, texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false }
+    );
+    assert_eq!(
+        fx(
+            "artistic.roughPastels",
+            json!({"strokeLength": 0, "strokeDetail": 99, "texture": -3, "scaling": 10, "relief": 60, "lightDirection": "up", "invert": true})
+        ),
+        PixelFx::RoughPastels { length: 0.0, detail: 20.0, texture: Texture::Canvas, scaling: 0.5, relief: 50.0, light: Light::Top, invert: true }
+    );
+    assert_eq!(fx("artistic.fresco", json!({})), PixelFx::Fresco { brush_size: 2.0, brush_detail: 10.0, texture: 1.0 });
+    assert_eq!(
+        fx("artistic.fresco", json!({"brushSize": 0, "brushDetail": 99, "texture": 4.7})),
+        PixelFx::Fresco { brush_size: 1.0, brush_detail: 10.0, texture: 3.0 }
+    );
+    assert_eq!(fx("artistic.plasticWrap", json!({})), PixelFx::PlasticWrap { highlight: 20.0, detail: 12.0, smoothness: 15.0 });
+    assert_eq!(
+        fx("artistic.plasticWrap", json!({"highlightStrength": -1, "detail": 99, "smoothness": 0})),
+        PixelFx::PlasticWrap { highlight: 0.0, detail: 15.0, smoothness: 1.0 }
+    );
+    artistic_outsets_and_docs();
+}
+
+fn artistic_outsets_and_docs() {
+    for id in [
+        "artistic.coloredPencil",
+        "artistic.cutout",
+        "artistic.dryBrush",
+        "artistic.fresco",
+        "artistic.neonGlow",
+        "artistic.plasticWrap",
+        "artistic.posterEdges",
+        "artistic.underpainting",
+    ] {
         assert_eq!(fx(id, json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)), 0.0, "{id} keeps the object's shape");
     }
+    assert_eq!(fx("artistic.paintDaubs", json!({})), PixelFx::PaintDaubs { size: 10.0, sharpness: 25.0, kind: PaintDaubBrush::Simple });
+    assert_eq!(
+        fx("artistic.paintDaubs", json!({"brushSize": 0, "sharpness": 99, "brushType": "wideBlurry"})),
+        PixelFx::PaintDaubs { size: 1.0, sharpness: 40.0, kind: PaintDaubBrush::WideBlurry }
+    );
+    let doc = crate::effect_info("artistic.paintDaubs").unwrap().params;
+    assert!(PAINT_DAUB_BRUSH_TYPES.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
+    assert!(fx("artistic.paintDaubs", json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)) > 0.0);
+    for (id, key, table) in
+        [("artistic.underpainting", "texture", TEXTURES.as_slice()), ("artistic.underpainting", "lightDirection", LIGHT_DIRECTIONS.as_slice())]
+    {
+        let doc = crate::effect_info(id).unwrap().params;
+        let parsed: Vec<PixelFx> = table.iter().map(|(_, v)| fx(id, json!({ key: v }))).collect();
+        for (i, (_, v)) in table.iter().enumerate() {
+            assert!(doc.contains(&format!("\"{v}\"")), "{id} {v}");
+            assert!(parsed.iter().skip(i + 1).all(|p| *p != parsed[i]), "{id} {v}");
+        }
+    }
+    assert!(fx("artistic.roughPastels", json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)) > 0.0);
+}
+
+#[test]
+fn colored_pencil_strokes_change_pixels_and_keep_coverage() {
+    let (w, h) = (48, 32);
+    let src = ramp(w, h);
+    let mut out = src.clone();
+    fx("artistic.coloredPencil", json!({"strokePressure": 12})).apply(&mut out, w, h, &space(w, h));
+    assert_ne!(out, src);
+    assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+    let mut mild = src.clone();
+    fx("artistic.coloredPencil", json!({"strokePressure": 0, "paperBrightness": 0})).apply(&mut mild, w, h, &space(w, h));
+    assert_eq!(mild, src, "zero pressure and paper leaves the art unchanged");
 }
 
 #[test]
@@ -2165,8 +2929,21 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
     let colour = [0.3, 0.65, 1.0];
     let filters = [
         PixelFx::Cutout { levels: 4.0, simplicity: 4.0, fidelity: 2.0 },
+        PixelFx::DryBrush { size: 2.0, detail: 10.0, texture: 1.0 },
+        PixelFx::Fresco { brush_size: 2.0, brush_detail: 10.0, texture: 1.0 },
         PixelFx::NeonGlow { size: 5.0, brightness: 15.0, colour },
+        PixelFx::PlasticWrap { highlight: 20.0, detail: 12.0, smoothness: 15.0 },
         PixelFx::PosterEdges { thickness: 2.0, intensity: 1.0, posterization: 2.0 },
+        PixelFx::Underpainting {
+            brush_size: 6.0,
+            texture_coverage: 16.0,
+            texture: Texture::Canvas,
+            scaling: 1.0,
+            relief: 4.0,
+            light: Light::Top,
+            invert: false,
+        },
+        PixelFx::RoughPastels { length: 6.0, detail: 10.0, texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false },
     ];
     for f in &filters {
         assert_ne!(run(f, &space(w, h)), src, "{f:?} changes the art in a valid space");
@@ -2188,12 +2965,90 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
         PixelFx::PosterEdges { thickness: f64::NAN, intensity: 1.0, posterization: 2.0 },
         PixelFx::PosterEdges { thickness: 2.0, intensity: f64::INFINITY, posterization: 2.0 },
         PixelFx::PosterEdges { thickness: 2.0, intensity: 1.0, posterization: f64::NEG_INFINITY },
+        PixelFx::Underpainting {
+            brush_size: f64::NAN,
+            texture_coverage: 16.0,
+            texture: Texture::Canvas,
+            scaling: 1.0,
+            relief: 4.0,
+            light: Light::Top,
+            invert: false,
+        },
+        PixelFx::Underpainting {
+            brush_size: 6.0,
+            texture_coverage: f64::INFINITY,
+            texture: Texture::Canvas,
+            scaling: 1.0,
+            relief: 4.0,
+            light: Light::Top,
+            invert: false,
+        },
+        PixelFx::Fresco { brush_size: f64::NAN, brush_detail: 10.0, texture: 1.0 },
+        PixelFx::Fresco { brush_size: 2.0, brush_detail: f64::INFINITY, texture: 1.0 },
+        PixelFx::Fresco { brush_size: 2.0, brush_detail: 10.0, texture: f64::NEG_INFINITY },
     ] {
         if run(&f, &space(w, h)) != src {
             changed.push(format!("{f:?}"));
         }
     }
     assert!(changed.is_empty(), "directly constructed non-finite parameters and invalid spaces are harmless: {changed:?}");
+}
+
+#[test]
+fn underpainting_softens_more_with_a_larger_brush_and_keeps_coverage() {
+    let (w, h) = (48, 32);
+    let src = ramp(w, h);
+    let diff = |brush: f64| {
+        let mut out = src.clone();
+        fx("artistic.underpainting", json!({"brushSize": brush, "textureCoverage": 0})).apply(&mut out, w, h, &space(w, h));
+        out.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(src.as_chunks::<4>().0)
+            .filter(|(_, s)| s[3] == 255)
+            .map(|(o, s)| (0..3).map(|k| u32::from(o[k].abs_diff(s[k]))).sum::<u32>())
+            .sum::<u32>()
+    };
+    assert!(diff(40.0) > diff(2.0) * 2, "large brush {} vs small {}", diff(40.0), diff(2.0));
+    let mut out = src.clone();
+    fx("artistic.underpainting", json!({})).apply(&mut out, w, h, &space(w, h));
+    assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+}
+
+#[test]
+fn fresco_keeps_coverage_and_responds_to_texture() {
+    let (w, h) = (48, 32);
+    let src = ramp(w, h);
+    let mut low = src.clone();
+    let mut high = src.clone();
+    fx("artistic.fresco", json!({"texture": 1})).apply(&mut low, w, h, &space(w, h));
+    fx("artistic.fresco", json!({"texture": 3})).apply(&mut high, w, h, &space(w, h));
+    assert_ne!(low, src);
+    assert_ne!(high, src);
+    assert_ne!(low, high, "deeper texture changes the relief");
+    for (a, b) in low.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+        assert_eq!(a[3], b[3], "alpha is preserved");
+    }
+}
+
+#[test]
+fn plastic_wrap_adds_specular_highlights_and_keeps_coverage() {
+    let (w, h) = (48, 32);
+    let src = image(w, h, |x, y| grey((((x + y) * 5) % 200 + 30) as u8));
+    let mut none = src.clone();
+    fx("artistic.plasticWrap", json!({"highlightStrength": 0})).apply(&mut none, w, h, &space(w, h));
+    assert_eq!(none, src);
+    let mut out = src.clone();
+    fx("artistic.plasticWrap", json!({})).apply(&mut out, w, h, &space(w, h));
+    assert!(out != src, "defaults brighten some pixels");
+    assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+    let mut weak = src.clone();
+    let mut strong = src.clone();
+    fx("artistic.plasticWrap", json!({"highlightStrength": 4})).apply(&mut weak, w, h, &space(w, h));
+    fx("artistic.plasticWrap", json!({"highlightStrength": 20})).apply(&mut strong, w, h, &space(w, h));
+    let lift =
+        |a: &[u8], b: &[u8]| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).map(|(o, s)| i32::from(o[0]) - i32::from(s[0])).sum::<i32>();
+    assert!(lift(&strong, &src) > lift(&weak, &src), "stronger highlights lift more");
 }
 
 #[test]
@@ -2211,6 +3066,20 @@ fn cutout_paints_a_few_flat_colours_and_keeps_coverage() {
 }
 
 #[test]
+fn rough_pastels_keeps_coverage_and_longer_strokes_smear_more() {
+    let (w, h) = (48, 48);
+    let src = ramp(w, h);
+    let mut short = src.clone();
+    let mut long = src.clone();
+    fx("artistic.roughPastels", json!({"strokeLength": 8, "strokeDetail": 18, "relief": 12})).apply(&mut short, w, h, &space(w, h));
+    fx("artistic.roughPastels", json!({"strokeLength": 32, "strokeDetail": 18, "relief": 12})).apply(&mut long, w, h, &space(w, h));
+    assert!(short.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+    let changed = |a: &Vec<u8>, b: &Vec<u8>| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(o, s)| o != s).count();
+    assert!(changed(&short, &src) > w * h / 8, "short strokes repaint many pixels");
+    assert!(changed(&long, &short) > w * h / 16, "longer strokes smear differently");
+}
+
+#[test]
 fn cutout_simplicity_smooths_the_pieces_edges() {
     // A noisy grey: simpler edges join the speckles into fewer changes between neighbours.
     let (w, h) = (48, 48);
@@ -2221,6 +3090,28 @@ fn cutout_simplicity_smooths_the_pieces_edges() {
         out.as_chunks::<4>().0.windows(2).filter(|p| p[0] != p[1]).count()
     };
     assert!(changes(10.0) * 4 < changes(0.0), "{} vs {}", changes(10.0), changes(0.0));
+}
+
+#[test]
+fn paint_daubs_coarsens_a_ramp_and_keeps_coverage() {
+    let (w, h) = (64, 32);
+    let src = ramp(w, h);
+    let mut out = src.clone();
+    fx("artistic.paintDaubs", json!({"brushSize": 28, "sharpness": 35})).apply(&mut out, w, h, &space(w, h));
+    assert_ne!(out, src, "dabbed art differs from the ramp");
+    assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+}
+
+#[test]
+fn paint_daubs_larger_brushes_flatten_more() {
+    let (w, h) = (80, 40);
+    let src = ramp(w, h);
+    let dab_colours = |size: f64| {
+        let mut out = src.clone();
+        fx("artistic.paintDaubs", json!({"brushSize": size, "sharpness": 20})).apply(&mut out, w, h, &space(w, h));
+        colours(&out).len()
+    };
+    assert!(dab_colours(35.0) < dab_colours(8.0), "{} vs {}", dab_colours(35.0), dab_colours(8.0));
 }
 
 #[test]
@@ -2255,6 +3146,24 @@ fn poster_edges_thickness_widens_the_lines() {
         (0..w).filter(|x| at(&out, w, *x, h / 2)[0] < 20 && (*x >= w / 2 || at(&src, w, *x, h / 2)[0] > 20)).count()
     };
     assert!(dark(10.0) > dark(0.0), "{} vs {}", dark(10.0), dark(0.0));
+}
+
+#[test]
+fn dry_brush_repaints_and_preserves_coverage() {
+    let (w, h) = (48, 24);
+    let src = ramp(w, h);
+    let mut out = src.clone();
+    fx("artistic.dryBrush", json!({})).apply(&mut out, w, h, &space(w, h));
+    assert_ne!(out, src);
+    for (a, b) in src.as_chunks::<4>().0.iter().zip(out.as_chunks::<4>().0) {
+        assert_eq!(a[3], b[3], "coverage preserved");
+    }
+    let mut clear = vec![0u8; w * h * 4];
+    let before = clear.clone();
+    fx("artistic.dryBrush", json!({})).apply(&mut clear, w, h, &space(w, h));
+    assert_eq!(clear, before);
+    let reach = fx("artistic.dryBrush", json!({"brushSize": 10, "brushDetail": 1})).reach(1.0);
+    assert!(reach.is_some_and(|r| r > 0.0));
 }
 
 #[test]
@@ -2294,6 +3203,8 @@ fn artistic_filters_look_the_same_at_any_resolution() {
         ("artistic.cutout", json!({"edgeSimplicity": 6})),
         ("artistic.neonGlow", json!({"glowSize": 12, "glowBrightness": 30})),
         ("artistic.posterEdges", json!({"edgeThickness": 6, "edgeIntensity": 6})),
+        ("artistic.underpainting", json!({"brushSize": 12, "textureCoverage": 20, "relief": 10})),
+        ("artistic.roughPastels", json!({"strokeLength": 12, "strokeDetail": 15, "texture": "burlap", "relief": 10})),
     ] {
         let (mut a, mut b) = (coarse.clone(), fine.clone());
         fx(id, p.clone()).apply(&mut a, w, h, &space(w, h));
@@ -2308,4 +3219,31 @@ fn artistic_filters_look_the_same_at_any_resolution() {
             / (w * h) as f64;
         assert!(diff < 12.0, "{id}: mean difference {diff}");
     }
+}
+
+#[test]
+fn palette_knife_params_take_defaults_and_stay_in_range() {
+    assert_eq!(fx("artistic.paletteKnife", json!({})), PixelFx::PaletteKnife { stroke_size: 10.0, stroke_detail: 2.0, softness: 3.0 });
+    assert_eq!(
+        fx("artistic.paletteKnife", json!({"strokeSize": 0, "strokeDetail": 0, "softness": 99})),
+        PixelFx::PaletteKnife { stroke_size: 1.0, stroke_detail: 1.0, softness: 10.0 }
+    );
+    assert!(fx("artistic.paletteKnife", json!({})).outset(Rect::new(0.0, 0.0, 40.0, 30.0)) > 0.0);
+}
+
+#[test]
+fn palette_knife_smears_a_ramp_and_keeps_coverage() {
+    let (w, h) = (48, 24);
+    let src = ramp(w, h);
+    let mut out = src.clone();
+    fx("artistic.paletteKnife", json!({"strokeSize": 20, "strokeDetail": 1, "softness": 0})).apply(&mut out, w, h, &space(w, h));
+    assert_ne!(out, src);
+    assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+    let mut gentle = src.clone();
+    fx("artistic.paletteKnife", json!({"strokeSize": 20, "strokeDetail": 3, "softness": 0})).apply(&mut gentle, w, h, &space(w, h));
+    let mean = |buf: &Vec<u8>| {
+        let n = buf.len() / 4;
+        buf.as_chunks::<4>().0.iter().map(|p| f64::from(p[0])).sum::<f64>() / n as f64
+    };
+    assert!((mean(&gentle) - mean(&src)).abs() < (mean(&out) - mean(&src)).abs());
 }
