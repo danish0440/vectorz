@@ -130,6 +130,8 @@ pub struct Layout<'a> {
     pub ppi: f64,
     /// A colour profile to embed.
     pub icc: Option<&'a [u8]>,
+    /// An XMP packet to store (tag 700).
+    pub xmp: Option<&'a str>,
 }
 
 /// Uncompressed bytes per strip (the size the TIFF specification recommends).
@@ -137,6 +139,7 @@ const STRIP_BYTES: usize = 8 << 10;
 
 /// A field's values.
 enum Values {
+    Byte(Vec<u8>),
     Ascii(Vec<u8>),
     Short(Vec<u16>),
     Long(Vec<u32>),
@@ -148,6 +151,7 @@ impl Values {
     /// Field type and count.
     fn kind(&self) -> (u16, usize) {
         match self {
+            Values::Byte(v) => (1, v.len()),
             Values::Ascii(v) => (2, v.len()),
             Values::Short(v) => (3, v.len()),
             Values::Long(v) => (4, v.len()),
@@ -159,7 +163,7 @@ impl Values {
     /// Size in bytes.
     fn len(&self) -> usize {
         match self {
-            Values::Ascii(v) | Values::Undefined(v) => v.len(),
+            Values::Byte(v) | Values::Ascii(v) | Values::Undefined(v) => v.len(),
             Values::Short(v) => v.len() * 2,
             Values::Long(v) => v.len() * 4,
             Values::Rational(..) => 8,
@@ -168,7 +172,7 @@ impl Values {
 
     fn bytes(&self, o: ByteOrder) -> Vec<u8> {
         match self {
-            Values::Ascii(v) | Values::Undefined(v) => v.clone(),
+            Values::Byte(v) | Values::Ascii(v) | Values::Undefined(v) => v.clone(),
             Values::Short(v) => v.iter().flat_map(|x| o.u16(*x)).collect(),
             Values::Long(v) => v.iter().flat_map(|x| o.u32(*x)).collect(),
             Values::Rational(n, d) => [o.u32(*n), o.u32(*d)].concat(),
@@ -192,12 +196,7 @@ pub fn write(img: &Image, l: &Layout) -> Result<Vec<u8>, String> {
         offsets.push(strips.len());
         match l.compression {
             Compression::None => strips.extend_from_slice(strip),
-            Compression::Lzw => {
-                let lzw = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
-                    .encode(strip)
-                    .map_err(|e| format!("TIFF encoding failed: {e}"))?;
-                strips.extend(lzw);
-            }
+            Compression::Lzw => strips.extend(craft_stream_codecs::lzw::encode(strip, true)),
             Compression::PackBits => strip.chunks(row).for_each(|r| packbits(r, &mut strips)),
         }
         // Strips start on a word boundary.
@@ -232,6 +231,9 @@ pub fn write(img: &Image, l: &Layout) -> Result<Vec<u8>, String> {
     if img.alpha {
         // Unassociated alpha.
         fields.push((338, Values::Short(vec![2])));
+    }
+    if let Some(xmp) = l.xmp {
+        fields.push((700, Values::Byte(xmp.as_bytes().to_vec())));
     }
     if let Some(icc) = l.icc {
         fields.push((34675, Values::Undefined(icc.to_vec())));
@@ -287,30 +289,7 @@ fn resolution(ppi: f64) -> Values {
 /// `data` run-length encoded (PackBits: what TIFF's compression 32773 and PostScript's
 /// `RunLengthDecode` read), without an end marker.
 pub fn packbits(data: &[u8], out: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < data.len() {
-        let Some(&b) = data.get(i) else { break };
-        let run = data.get(i..).map_or(1, |rest| rest.iter().take(128).take_while(|x| **x == b).count());
-        if run >= 3 {
-            out.push((257 - run) as u8);
-            out.push(b);
-            i += run;
-            continue;
-        }
-        // Literal bytes up to the next run of three.
-        let mut j = i;
-        while j < data.len() && j - i < 128 {
-            let three = data.get(j..j + 3).is_some_and(|w| w[0] == w[1] && w[1] == w[2]);
-            if three {
-                break;
-            }
-            j += 1;
-        }
-        let j = j.max(i + 1).min(data.len());
-        out.push((j - i - 1) as u8);
-        out.extend(data.get(i..j).unwrap_or_default());
-        i = j;
-    }
+    craft_stream_codecs::runlength::encode_packbits_into(data, out);
 }
 
 /// The TIFF options of a raster export.
@@ -331,18 +310,18 @@ impl Default for TiffOptions {
 
 /// `img` as a TIFF in `o.color_model`: RGB, with an alpha channel when some pixel isn't opaque,
 /// grey on white (few readers take grey with alpha), or CMYK (its colours separated on white;
-/// [`crate::Renderer::export_region`] draws inks).
-pub fn encode(img: &Rendered, ppi: f64, o: &TiffOptions) -> Result<Vec<u8>, String> {
+/// [`crate::Renderer::export_region`] draws inks), holding the XMP packet `xmp`, if any.
+pub fn encode(img: &Rendered, ppi: f64, xmp: Option<&str>, o: &TiffOptions) -> Result<Vec<u8>, String> {
     let px = match o.color_model {
         ColorModel::Cmyk => jpeg::separated(img),
         ColorModel::Rgb | ColorModel::Gray => img.to_straight(),
     };
-    encode_samples(&px, img.width, img.height, ppi, o)
+    encode_samples(&px, img.width, img.height, ppi, xmp, o)
 }
 
 /// Pixels as a TIFF in `o.color_model` (see [`encode`]): straight RGBA for RGB and grey, ink
 /// amounts for CMYK.
-pub(crate) fn encode_samples(px: &[u8], width: u32, height: u32, ppi: f64, o: &TiffOptions) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_samples(px: &[u8], width: u32, height: u32, ppi: f64, xmp: Option<&str>, o: &TiffOptions) -> Result<Vec<u8>, String> {
     let model = o.color_model;
     let (data, photometric, alpha) = match model {
         ColorModel::Cmyk => (Cow::Borrowed(px), Photometric::Separated, false),
@@ -361,5 +340,5 @@ pub(crate) fn encode_samples(px: &[u8], width: u32, height: u32, ppi: f64, o: &T
     let samples = (model.channels() + usize::from(alpha)) as u16;
     let image = Image { width, height, data: &data, photometric, samples, bits: 8, alpha };
     let compression = if o.lzw { Compression::Lzw } else { Compression::None };
-    write(&image, &Layout { byte_order: o.byte_order, compression, ppi, icc: icc.as_deref() })
+    write(&image, &Layout { byte_order: o.byte_order, compression, ppi, icc: icc.as_deref(), xmp })
 }
