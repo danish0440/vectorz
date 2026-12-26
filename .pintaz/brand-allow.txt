@@ -1,3 +1,86 @@
+apps/vectorz-cli/src/main.rs: saved agent folders (Documents/ArtCraft/Agents/VectorZ when none is set); the
+apps/vectorz/Cargo.toml: # The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
+apps/vectorz/src/app.rs: // An ArtCraft sign-in nobody confirmed is ended on the server, which takes a request or two.
+apps/vectorz/src/host_services.rs: /// Preferences › ArtCraft Account: the account service and the sign-in the Craft apps on this computer share. Makes no
+apps/vectorz/src/host_services.rs: /// Windows: PhotoZ's installer puts it in `ArtCraft\PhotoZ` under a folder of
+apps/vectorz/src/host_services.rs: /// registers, then `ArtCraft\PhotoZ` in the per-user and per-machine program folders, then
+apps/vectorz/src/host_services.rs: /// spaces or quotes, like `C:\Program Files\ArtCraft\PhotoZ\photocraft.exe`.
+apps/vectorz/src/host_services.rs: Some(std::path::PathBuf::from(r"C:\Program Files\ArtCraft\PhotoZ\photocraft.exe"))
+apps/vectorz/src/host_services.rs: log::warn!("no ArtCraft account page: {error}");
+apps/vectorz/src/host_services.rs: registered_path(&wide(r"C:\Program Files\ArtCraft\PhotoZ\photocraft.exe")),
+apps/vectorz/src/launch_profile.rs: //! nightly launches self-isolate into [`craft_nightly::canonical_profile_root`], while ArtCraft
 crates/engine/src/cmd/help.rs: //! Help → community and project links (the ArtCraft Discord, website, this app's page and its
-crates/ui-egui/src/dialogs/about.rs: // PINTAZ-ABOUT: required credit (Apache-2.0 change notice; ArtCraft brand licence)
-crates/ui-egui/src/dialogs/about.rs: ui.label("Based on VectorCraft by Storytold (ArtCraft), Apache-2.0. Changes by PINTAZ TECHNOLOGIES.");
+crates/mcp/Cargo.toml: # `automation-agents` and `control-agents`: plain `mcp` finds the open window through the ArtCraft
+crates/mcp/src/agents.rs: /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorZ`).
+crates/ui-egui/Cargo.toml: # The ArtCraft account service and the Craft apps' shared sign-in (`src/artcraft_account/desktop.rs`).
+crates/ui-egui/src/agents.rs: //! folders: those set in Preferences › AI Integrations, or `Documents/ArtCraft/Agents/VectorZ`
+crates/ui-egui/src/agents.rs: /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorZ`).
+crates/ui-egui/src/artcraft_account.rs: //! The ArtCraft account in the window: Preferences › ArtCraft Account signs in through the browser, shows the credit
+crates/ui-egui/src/artcraft_account.rs: //! The page starts with the one setting, Use ArtCraft in This App ([`UiState::artcraft`](crate::state::UiState)), which
+crates/ui-egui/src/artcraft_account.rs: //! balance and signs out. Buying credits, plans and everything else happen on ArtCraft's website, which the page links
+crates/ui-egui/src/artcraft_account.rs: //! out, opens ArtCraft's website or changes the setting, and a press that automation injected does nothing.
+crates/ui-egui/src/artcraft_account.rs: /// Use ArtCraft in This App.
+crates/ui-egui/src/artcraft_account.rs: const USE_ARTCRAFT: &str = tl_later!("Use ArtCraft in This App");
+crates/ui-egui/src/artcraft_account.rs: pub const PAGE: &str = "ArtCraft Account";
+crates/ui-egui/src/artcraft_account/desktop.rs: "This app does not use ArtCraft now. Turn it on to sign in and see your credits. A sign-in saved on this computer stays until you sign out."
+crates/ui-egui/src/artcraft_account/desktop.rs: (None, true) => app.status(tl!("Couldn't sign out: ArtCraft could not be reached.")),
+crates/ui-egui/src/artcraft_account/desktop.rs: // Turned off while it was being saved: the page reads it when ArtCraft is on again.
+crates/ui-egui/src/artcraft_account/desktop.rs: //! The desktop's ArtCraft account: the Preferences page over the shared screens ([`craft::artcraft_ui`]) and the account
+crates/ui-egui/src/artcraft_account/desktop.rs: /// A session that ArtCraft still accepts, and what the dialog says of it.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Nothing here can tell whether ArtCraft still accepts a session, or end it.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Preferences, or when ArtCraft was turned off meanwhile, the status bar says it.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Sessions ArtCraft still accepts, with what the dialog says of each, for the job that ends them.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Signs out: on ArtCraft and here, or with `here_only` on this computer alone. Signs out the sign-in of an earlier try,
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The host, while the person has ArtCraft on.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The identifier and the name of the ArtCraft account on the shared list. Reads no session, so the password storage
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The sign-out did not finish; whether that is because ArtCraft could not be told.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Turns ArtCraft on or off in this app, at once. Off gives up what is under way and forgets what was read; the sign-in
+crates/ui-egui/src/artcraft_account/desktop.rs: None => app.status(tl!("Signed out of ArtCraft.")),
+crates/ui-egui/src/artcraft_account/desktop.rs: Text::new(tl!("Checking your ArtCraft sign-in…")).shade(Shade::Muted).show(ui);
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("An ArtCraft sign-in could not be ended. Open the ArtCraft Account page in Preferences to try again."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("ArtCraft is still ending an earlier sign-in. Try again in a moment."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("ArtCraft is still signing out. Try again in a moment."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("ArtCraft's last answer was lost. If it signed this app in, that sign-in ends by itself."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("Still checking your earlier ArtCraft sign-in. Try again in a moment."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("This computer could not save your ArtCraft sign-in, so you are not signed in."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("Your ArtCraft sign-in is being saved."));
+crates/ui-egui/src/artcraft_account/desktop.rs: const PAGE_NAME: &str = "ArtCraft Desktop";
+crates/ui-egui/src/artcraft_account/desktop.rs: if done { app.status(tl!("ArtCraft ended the sign-in.")) } else { maybe_open(app) }
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: // Nothing is read while ArtCraft is off, so the reading comes when the store shows its account again.
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: //! Preferences › ArtCraft Account, over a stand-in for the account service and one for the shared sign-in. Nothing here
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: /// The person can turn ArtCraft off while the sign-in they confirmed is being saved.
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: assert!(rig.app.ui.status.contains("could not save your ArtCraft sign-in"), "{}", rig.app.ui.status);
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: assert!(rig.says("You were signed out of ArtCraft."));
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: const LINK: &str = "https://app.getartcraft.com/login/desktop#approval_token=needle-approval-0123456789abcdefghijklmnopq";
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: for (reply, says) in [(broken(), "ArtCraft is not responding right now."), (Some((429, "{}".into())), "Too many sign-in attempts")] {
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: rig.see("ArtCraft could not be reached.");
+crates/ui-egui/src/brand.rs: //! The ArtCraft mark (`docs/brand/`) is a trademark that is shown only as supplied, in blue or in
+crates/ui-egui/src/brand.rs: /// The ArtCraft mark as the icon of a button on the title bar. The bar's color picks the supplied
+crates/ui-egui/src/brand.rs: /// The colors the ArtCraft mark is supplied in, each 1024 px square on a transparent ground.
+crates/ui-egui/src/brand.rs: /// The store that holds the ArtCraft mark's texture for each color and size it is drawn at.
+crates/ui-egui/src/chrome.rs: /// The ArtCraft mark is drawn square, unrotated and untinted inside its button, from a texture with one texel for
+crates/ui-egui/src/chrome.rs: /// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
+crates/ui-egui/src/chrome.rs: /// The start of the bar: the brand mark (the OS draws its own icon in a native frame), the ArtCraft mark, Home and the
+crates/ui-egui/src/chrome/tests.rs: /// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
+crates/ui-egui/src/chrome/tests.rs: /// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
+crates/ui-egui/src/lib.rs: /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
+crates/ui-egui/src/prefs_dialog.rs: /// The English names of the window's pages: the preference categories, then ArtCraft Account where the host keeps a
+crates/ui-egui/src/prefs_dialog/model.rs: "While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorz-cli mcp. Agents open and save
+crates/ui-egui/src/prefs_dialog/model.rs: // The ArtCraft account, a page of its own too: signing in and out and its one setting happen at once.
+crates/ui-egui/src/services.rs: /// Preferences › ArtCraft Account: the account service, where the sign-in is kept, and what opens the approval page
+crates/ui-egui/src/state.rs: /// Preferences › ArtCraft Account: whether this app uses ArtCraft, on in a file that doesn't say.
+packaging/linux/flatpak/com.pintaz.vectorz.bundle.yml: - --filesystem=xdg-data/ArtCraft/versions:ro
+packaging/linux/flatpak/com.pintaz.vectorz.yml: - --filesystem=xdg-data/ArtCraft/versions:ro
+packaging/windows/check-install-policy.ps1: $directories['CraftSuiteFolder'][1] -ne 'ArtCraft') { throw 'Expected the app under the ArtCraft suite folder.' }
+packaging/windows/check-install-policy.ps1: $machineFolder = (Join-Path $machineRoot "ArtCraft\$($policy.name)") + '\'
+packaging/windows/check-install-policy.ps1: $userDefault = (Join-Path $env:LOCALAPPDATA "Programs\ArtCraft\$($policy.name)") + '\'
+packaging/windows/check-install-policy.ps1: $wanted = if ($scope -eq '1') { $machineFolder } else { (Join-Path $env:LOCALAPPDATA "Programs\ArtCraft\$($policy.name)") + '\' }
+packaging/windows/check-install-policy.ps1: if ($dirs['INSTALLFOLDER'][0] -ne 'CraftSuiteFolder' -or $dirs['CraftSuiteFolder'][1] -ne 'ArtCraft' -or
+packaging/windows/check-install-policy.ps1: throw 'Launcher new-install folder must be under the per-user ArtCraft suite root.'
+packaging/windows/install-policy.wxi: <Control Id="Info" Type="Text" X="20" Y="50" Width="330" Height="30" Text="{\CraftScopeText}An update keeps the existing folder. New copies use the ArtCraft fol
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder" Value="[%ProgramFiles(x86)]\ArtCraft\VectorZ\" After="CraftRestoreUserFolder" Sequence="ui" C
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder" Value="[%ProgramW6432]\ArtCraft\VectorZ\" After="CraftRestoreUserFolder" Sequence="ui" Condit
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder32" Value="[%ProgramFiles]\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder" Sequence="ui" C
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultUserFolder" Value="[LocalAppDataFolder]Programs\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder" Sequenc
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultUserFolder" Value="[LocalAppDataFolder]Programs\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder32" Seque
