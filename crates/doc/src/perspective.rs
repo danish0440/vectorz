@@ -4,10 +4,10 @@
 //! crate). Which plane an object lies on is kept on the object, so copies, duplicates and pastes
 //! stay attached and deleted objects leave nothing stale behind.
 
+use craft_geom::{Homography, Point, Rect};
 use serde::{Deserialize, Serialize};
-use vectorz_geom::{Homography, Rect};
 
-use crate::{Node, NodeKind};
+use crate::{Node, NodeKind, SymbolBoxes};
 
 /// The plane an object in perspective lies on.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -58,12 +58,52 @@ impl Node {
         }
     }
 
-    /// Keep a projection drawing the same picture moved by `a` (the flat art moves by `a` too).
-    pub(crate) fn transform_projection(&mut self, a: vectorz_geom::Affine) {
+    /// The corners of the box a symbol instance or type is drawn in, on the page (top left, top
+    /// right, bottom right, bottom left): an instance's art box (measured from `symbols`, or
+    /// `SYMBOL_SQUARE` when it has none) placed by its transform and its symbol's 9-slice guides, and
+    /// type's flat bounds, both through the projection of type or an instance in perspective. Joined
+    /// by straight lines, they outline the box as drawn. When the projection sends a corner to
+    /// infinity the corners stay flat, as the flat box is kept for [`Node::geometric_bounds_with`].
+    /// `None` for other objects and for type without bounds.
+    pub fn drawn_corners(&self, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
+        let flat = self.flat_corners(symbols)?;
+        Some(self.project_corners(flat).unwrap_or(flat))
+    }
+
+    /// [`Node::drawn_corners`], with `None` when the projection sends a corner to infinity or behind
+    /// the viewer.
+    pub fn projected_corners(&self, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
+        self.project_corners(self.flat_corners(symbols)?)
+    }
+
+    /// The corners of [`Node::drawn_corners`] before the projection.
+    fn flat_corners(&self, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
+        match &self.kind {
+            NodeKind::SymbolInstance { symbol, xf } => Some(symbols.placed_corners(self, symbol, *xf)),
+            NodeKind::Text(t) => {
+                let b = t.bounds()?;
+                Some([(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| Point::new(x, y)))
+            }
+            _ => None,
+        }
+    }
+
+    /// `flat` through the projection, unchanged without one. `None` when a corner does not project to
+    /// a point in front of the viewer.
+    fn project_corners(&self, flat: [Point; 4]) -> Option<[Point; 4]> {
+        let Some(h) = self.projection() else { return Some(flat) };
+        let [a, b, c, d] = flat.map(|p| h.apply(p));
+        Some([a?, b?, c?, d?])
+    }
+
+    /// Keep a projection drawing the same picture moved by `a` (the flat art moves by `a` too). An
+    /// invertible `a` that the projection cannot follow removes it, and the art is drawn flat.
+    pub fn transform_projection(&mut self, a: craft_geom::Affine) {
         if let Some(p) = self.extras_if_any().and_then(|e| e.perspective.as_deref_mut())
-            && let Some(h) = p.homography().and_then(|h| h.conjugated(a))
+            && let Some(h) = p.homography()
+            && Homography::affine_is_invertible(a)
         {
-            p.projection = Some(h.to_array());
+            p.projection = h.conjugated(a).map(|h| h.to_array());
         }
     }
 }

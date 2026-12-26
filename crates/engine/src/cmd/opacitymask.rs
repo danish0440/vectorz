@@ -3,18 +3,18 @@
 //!
 //! The mask art is stored on the masked object ([`vectorz_doc::OpacityMask`]), outside the
 //! layer tree, so it is never hit-tested or selected. Its luminance sets the object's opacity.
-//! Every command here (and `transparency.set`) acts on [`transparency_targets`]: explicit ids, else
-//! the object whose mask is being edited, else the selection.
+//! Mask commands keep their original targets. Whole-object transparency follows the compound that
+//! draws the selected member paths.
 
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use vectorz_color::BlendMode;
-use vectorz_doc::{Document, Knockout, Node, NodeId, OpacityMask, Selection};
+use vectorz_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Selection};
 
 use super::maskedit::{begin, finish, mask_group, mask_parts, show_editing};
 use super::pathops::{Beside, separate};
-use super::*;
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, ids_param, ok, switch_or, targets};
 use crate::EngineError;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -24,8 +24,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{ids?, clip?, invert?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask → {id, editing}",
-            has_doc,
+            "{ids?, clip?, invert?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask; one target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
+            can_make,
             make
         ),
         cmd!(
@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Window", "Transparency"],
             None,
             "{id?|ids?} put the mask art back above each masked object (default: the selection, or the object whose mask is being edited, which leaves mask editing)",
-            has_doc,
+            can_change_mask,
             release
         ),
         cmd!(
@@ -43,25 +43,22 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Window", "Transparency"],
             None,
             "{id?|ids?} keep the mask but stop applying it",
-            has_doc,
+            can_change_mask,
             |s, p| set_flags(s, p, "Disable Opacity Mask", &json!({ "disabled": true }))
         ),
-        cmd!("transparency.enableOpacityMask", "Enable Opacity Mask", ["Window", "Transparency"], None, "{id?|ids?}", has_doc, |s, p| set_flags(
-            s,
-            p,
-            "Enable Opacity Mask",
-            &json!({ "disabled": false })
-        )),
+        cmd!("transparency.enableOpacityMask", "Enable Opacity Mask", ["Window", "Transparency"], None, "{id?|ids?}", can_change_mask, |s, p| {
+            set_flags(s, p, "Enable Opacity Mask", &json!({ "disabled": false }))
+        }),
         cmd!(
             "transparency.unlinkOpacityMask",
             "Unlink Opacity Mask",
             ["Window", "Transparency"],
             None,
             "{id?|ids?} the object moves without its mask",
-            has_doc,
+            can_change_mask,
             |s, p| set_flags(s, p, "Unlink Opacity Mask", &json!({ "linked": false }))
         ),
-        cmd!("transparency.linkOpacityMask", "Link Opacity Mask", ["Window", "Transparency"], None, "{id?|ids?}", has_doc, |s, p| set_flags(
+        cmd!("transparency.linkOpacityMask", "Link Opacity Mask", ["Window", "Transparency"], None, "{id?|ids?}", can_change_mask, |s, p| set_flags(
             s,
             p,
             "Link Opacity Mask",
@@ -73,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{id?|ids?, clip?, invert?, disabled?, linked?} change the opacity masks of `ids`, the selection, or the object whose mask is being edited",
-            has_doc,
+            can_change_mask,
             |s, p| set_flags(s, p, "Opacity Mask Options", p)
         ),
         cmd!(
@@ -108,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency Info",
             [],
             None,
-            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none); editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
+            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, with an object of a dynamic symbol instance selected by Direct Selection, opacity and blend are that object's for this instance, as transparency.set changes them; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
             has_doc,
             info
         ),
@@ -133,18 +130,36 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The objects the Transparency panel's commands act on: `ids` / `id`, else the object whose
-/// opacity mask is being edited (the selection then is its mask art), else the targeted object,
-/// group or layer (`layer.target`), else the selection.
-pub(crate) fn transparency_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// The objects that can carry the mask: explicit ids, else the object whose mask is being edited,
+/// else the targeted object, group or layer (`layer.target`), else the selection.
+fn mask_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     if p.get("ids").is_some() || p.get("id").is_some() {
         return targets(s, p);
     }
     Ok(match st.doc.mask_edit {
-        Some(me) => vec![me.object],
+        Some(edit) => vec![edit.object],
         None => st.selection.subjects().to_vec(),
     })
+}
+
+/// The objects that supply the drawn transparency. A compound represents the members it draws.
+pub(crate) fn transparency_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let st = s.doc()?;
+    let mut ids = mask_targets(s, p)?;
+    if st.doc.mask_edit.is_some() && p.get("ids").is_none() && p.get("id").is_none() {
+        return Ok(ids);
+    }
+    for id in &mut ids {
+        if let Some(node) = st.doc.node(*id) {
+            *id = super::appearance_owner(&st.doc, node).id;
+        }
+    }
+    if ids.len() > 1 {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+    }
+    Ok(ids)
 }
 
 /// An opacity parameter, in percent (0..100) everywhere, as the model's 0..1.
@@ -152,14 +167,63 @@ pub(crate) fn percent(o: f64) -> f32 {
     (o / 100.0).clamp(0.0, 1.0) as f32
 }
 
-/// The [`transparency_targets`] that have an opacity mask.
+/// Refuses a command that would change [`transparency_targets`] when they are the selection, without
+/// `id` or `ids` and outside mask editing, while an object of a dynamic symbol instance's art is
+/// selected: the instance's transparency and mask change only when the instance is selected.
+pub(crate) fn refuse_symbol_part_unnamed(s: &Session, p: &Value) -> Result<()> {
+    if p.get("ids").is_none() && p.get("id").is_none() && s.doc()?.doc.mask_edit.is_none() {
+        super::edit::refuse_symbol_part(s)?;
+    }
+    Ok(())
+}
+
+/// The [`mask_targets`] that have an opacity mask, refused as
+/// [`refuse_symbol_part_unnamed`] says.
 fn masked_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
-    let ids: Vec<NodeId> = transparency_targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.extras().mask.is_some())).collect();
+    refuse_symbol_part_unnamed(s, p)?;
+    let ids: Vec<NodeId> = mask_targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.extras().mask.is_some())).collect();
     if ids.is_empty() {
         return Err(EngineError::Other("no target object has an opacity mask: select one or give `id`".into()));
     }
     Ok(ids)
+}
+
+/// The commands that change an existing opacity mask: a document is open, and outside mask editing
+/// no object of a dynamic symbol instance's art is selected ([`masked_targets`]).
+fn can_change_mask(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    if s.active().is_some_and(|st| st.doc.mask_edit.is_some()) { Ok(()) } else { super::edit::no_symbol_part(s) }
+}
+
+/// Make Opacity Mask: a document is open, and one selected object, which [`make`] gives an empty
+/// mask and takes into mask editing, is where mask editing can be entered
+/// ([`super::maskedit::can_edit_mask`]: not in isolation mode or pattern editing mode). The
+/// selection is one object when it has one subject root, which `make` masks without `ids`, and at
+/// most one outermost object, which it masks with `ids` (a call's `ids` stand in for the selection
+/// here). A targeted layer is one subject root however many objects it selects. `make` itself
+/// refuses any single target in those modes, a layer included, so a selection with a target counts
+/// as one object. The check sorts the selection into paint order for its outermost objects only when it has one
+/// subject root and no target.
+fn can_make(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    let Some(st) = s.active() else { return Ok(()) };
+    let roots = super::appearance::subject_roots(s).map_or(0, |r| r.len());
+    if roots != 1 {
+        return Ok(());
+    }
+    let one = st.selection.target.is_some() || {
+        #[cfg(test)]
+        OUTERMOST_FOUND.set(OUTERMOST_FOUND.get() + 1);
+        super::edit::outermost(&st.doc, st.selection.in_paint_order(&st.doc)).len() <= 1
+    };
+    if one { super::maskedit::can_edit_mask(s) } else { Ok(()) }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`can_make`] found the selection's outermost objects on this thread.
+    static OUTERMOST_FOUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
@@ -168,41 +232,95 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     if d.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
     }
-    let ids = match ids_param(p, "ids") {
+    // A layer among several targets stands for its art that can be edited: visible and unlocked,
+    // with every layer it is in, and not on a locked artboard. A hidden, locked or template layer
+    // gives none. An object among the targets, or named in `ids` inside another one, must be
+    // editable in the same way.
+    let editable = d.editable();
+    let check = |ids: &[NodeId]| match ids.iter().find(|id| d.node(**id).is_some_and(|n| !n.is_layer()) && !editable(**id)) {
+        Some(id) => Err(bad(C, format!("object {} is hidden or locked, or on a locked artboard", id.0))),
+        None => Ok(()),
+    };
+    let mut ids = match ids_param(p, "ids", C)? {
         Some(ids) => {
             if let Some(id) = ids.iter().find(|id| d.node(**id).is_none()) {
                 return Err(EngineError::NoNode(*id));
             }
+            check(&ids)?;
             super::edit::outermost(d, Selection { objects: ids, ..Default::default() }.in_paint_order(d))
         }
         None => super::appearance::subject_roots(s)?,
     };
+    check(&ids)?;
+    let art_of = |id: NodeId| match d.node(id) {
+        Some(n) if n.is_layer() && (!n.visible || n.locked || n.is_template()) => vec![],
+        Some(n) if n.is_layer() => n.layer_art(true).into_iter().filter(|c| editable(*c)).collect(),
+        _ => vec![id],
+    };
+    // A layer on top: the topmost object of its art is the mask, and the rest of it is masked.
+    if ids.len() > 1
+        && let Some(&top) = ids.last()
+        && d.node(top).is_some_and(Node::is_layer)
+    {
+        let top_art = super::edit::outermost(d, d.paint_order(art_of(top)));
+        if top_art.is_empty() {
+            return Err(bad(C, "select the art and, on top of it, the mask object"));
+        }
+        ids.pop();
+        ids.extend(top_art);
+    }
     let Some((&top, below)) = ids.split_last() else { return Err(bad(C, "select the art and, on top of it, the mask object")) };
-    let clip = bool_or(p, "clip", !s.menu.new_masks_unclipped);
-    let invert = bool_or(p, "invert", s.menu.new_masks_inverted);
+    // One target gets an empty mask and enters mask editing, which isolation mode and pattern
+    // editing mode do not allow.
+    if below.is_empty()
+        && let Some(why) = super::maskedit::mask_editing_refused(s.doc()?)
+    {
+        return Err(bad(C, why));
+    }
+    let clip = switch_or(p, "clip", !s.menu.new_masks_unclipped, C)?;
+    let invert = switch_or(p, "invert", s.menu.new_masks_inverted, C)?;
     // Several objects: the top one is the mask. One: an empty mask, drawn in mask editing.
     let (art, mask_id) = if below.is_empty() { (&ids[..], None) } else { (below, Some(top)) };
+    // Several objects go into a new group, and a layer can't: the group takes a layer's art.
+    let contents;
+    let art = if art.len() > 1 && art.iter().any(|id| d.node(*id).is_some_and(Node::is_layer)) {
+        contents = super::edit::outermost(d, d.paint_order(art.iter().flat_map(|id| art_of(*id))));
+        if contents.is_empty() {
+            return Err(bad(C, "the layers hold no art to mask"));
+        }
+        &contents[..]
+    } else {
+        art
+    };
+    drop(editable);
+    let taken: Vec<NodeId> = art.iter().copied().chain(mask_id).collect();
     let (id, layer) = s.edit("Make Opacity Mask", |d, sel| {
-        let mask_art = match mask_id {
-            Some(m) => (*d.remove(m)?).clone(),
-            None => mask_group(vec![]),
-        };
-        // Several objects are grouped so they share one mask.
-        let target = if let [one] = art {
-            *one
-        } else if separate(d, art) {
-            let gid = d.alloc_id();
-            d.wrap(art, |children| Node::group(gid, children))?
-        } else {
-            let last = art[art.len() - 1];
-            let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;
-            let gid = d.alloc_id();
-            d.insert(par, idx + 1, Node::group(gid, vec![]))?;
-            for id in art {
-                d.move_node(*id, Some(gid), usize::MAX)?;
-            }
-            gid
-        };
+        // Several objects go into one group, where the topmost of them is.
+        super::intertwine::check_joining(d, art, C)?;
+        // The mask object leaves its place too, so it counts as a source a Template Repeater loses.
+        let (mask_art, target) = d.keep_template_sources(&taken, |d| -> Result<_> {
+            let mask_art = match mask_id {
+                Some(m) => (*d.remove(m)?).clone(),
+                None => mask_group(vec![]),
+            };
+            // Several objects are grouped so they share one mask.
+            let target = if let [one] = art {
+                *one
+            } else if separate(d, art) {
+                let gid = d.alloc_id();
+                d.wrap(art, |children| Node::group(gid, children))?
+            } else {
+                let last = art[art.len() - 1];
+                let (par, idx, _) = d.position(last).ok_or(EngineError::NoNode(last))?;
+                let gid = d.alloc_id();
+                d.insert(par, idx + 1, Node::group(gid, vec![]))?;
+                for id in art {
+                    d.move_node(*id, Some(gid), usize::MAX)?;
+                }
+                gid
+            };
+            Ok((mask_art, target))
+        })?;
         let n = d.node_mut(target).ok_or(EngineError::NoNode(target))?;
         if n.extras().mask.is_some() {
             return Err(EngineError::Other("the object already has an opacity mask".into()));
@@ -226,17 +344,21 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Release Opacity Mask", |d, sel| {
         // Leave mask editing first: its art goes back into the mask, which is released below.
         finish(d, sel);
-        let mut out = vec![];
+        let (mut out, mut brought) = (vec![], vec![]);
         let mut released = Beside::above(d, &ids);
         for id in &ids {
             let Some(m) = d.node_mut(*id).and_then(|n| n.extras_mut().mask.take()) else { continue };
             out.push(*id);
             // Fresh ids: copies of a masked object share the ids inside their mask art.
-            let parts: Vec<Node> = mask_parts(&m.art).iter().map(|part| d.reid(part)).collect();
+            let parts = d.reid_connector_parts(&mask_parts(&m.art));
+            brought.extend(parts.iter().map(|p| p.id));
             out.extend(parts.iter().map(|p| p.id));
             released.put(d, *id, parts)?;
         }
         released.finish(d)?;
+        super::intertwine::check_placed(d, &brought, "transparency.releaseOpacityMask")?;
+        // Copied type whose layout caches `reid` dropped has them again.
+        super::typecmd::refresh_bounds_of(d, &out);
         sel.set(out);
         Ok(())
     })?;
@@ -248,8 +370,13 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Set the mask flags given in `p` on the masked objects among `target`'s targets.
 fn set_flags(s: &mut Session, target: &Value, label: &str, p: &Value) -> Result<Value> {
-    let get = |k: &str| p.get(k).and_then(Value::as_bool);
-    let (clip, invert, disabled, linked) = (get("clip"), get("invert"), get("disabled"), get("linked"));
+    let get = |k: &str| -> Result<Option<bool>> {
+        match super::given(p, k) {
+            None => Ok(None),
+            Some(_) => switch_or(p, k, false, "transparency.setOpacityMask").map(Some),
+        }
+    };
+    let (clip, invert, disabled, linked) = (get("clip")?, get("invert")?, get("disabled")?, get("linked")?);
     if clip.is_none() && invert.is_none() && disabled.is_none() && linked.is_none() {
         return Err(bad("transparency.setOpacityMask", "give at least one of clip, invert, disabled, linked"));
     }
@@ -281,7 +408,7 @@ fn set_flags(s: &mut Session, target: &Value, label: &str, p: &Value) -> Result<
 }
 
 fn toggle_new_clip(s: &mut Session, p: &Value) -> Result<Value> {
-    let v = bool_or(p, "value", s.menu.new_masks_unclipped);
+    let v = switch_or(p, "value", s.menu.new_masks_unclipped, "transparency.toggleNewMasksClipping")?;
     s.menu.new_masks_unclipped = !v;
     Ok(json!({ "value": v }))
 }
@@ -294,7 +421,7 @@ fn toggle_page(s: &mut Session, p: &Value, knockout: bool) -> Result<Value> {
     }
     let d = &s.doc()?.doc;
     let cur = if knockout { d.page_knockout } else { d.page_isolate };
-    let v = bool_or(p, "value", !cur);
+    let v = switch_or(p, "value", !cur, if knockout { "transparency.togglePageKnockoutGroup" } else { "transparency.togglePageIsolatedBlending" })?;
     if v != cur {
         s.edit(if knockout { "Page Knockout Group" } else { "Page Isolated Blending" }, |d, _| {
             *flag(d, knockout) = v;
@@ -305,7 +432,7 @@ fn toggle_page(s: &mut Session, p: &Value, knockout: bool) -> Result<Value> {
 }
 
 fn toggle_new_invert(s: &mut Session, p: &Value) -> Result<Value> {
-    let v = bool_or(p, "value", !s.menu.new_masks_inverted);
+    let v = switch_or(p, "value", !s.menu.new_masks_inverted, "transparency.toggleNewMasksInverted")?;
     s.menu.new_masks_inverted = v;
     Ok(json!({ "value": v }))
 }
@@ -341,6 +468,22 @@ impl TransparencyInfo {
             ids,
         }
     }
+
+    /// The opacity of the picked gradient mesh `points` (see `transparency.set`) instead of their
+    /// objects': `None` where they differ.
+    fn with_mesh_points(mut self, d: &Document, points: Option<Vec<(NodeId, Vec<usize>)>>) -> Self {
+        let Some(points) = points else { return self };
+        let mut all = points.iter().flat_map(|(id, v)| {
+            let m = match d.node(*id).map(|n| &n.kind) {
+                Some(NodeKind::Mesh(m)) => Some(m),
+                _ => None,
+            };
+            v.iter().filter_map(move |i| m?.points.get(*i)).map(|q| (q.opacity as f64 * 10_000.0).round() as i64)
+        });
+        let first = all.next();
+        self.opacity = first.filter(|f| all.all(|o| o == *f)).map(|o| o as f64 / 100.0);
+        self
+    }
 }
 
 /// The nodes of `ids` that exist: looked up one by one when few, else in one walk of the tree.
@@ -364,19 +507,63 @@ impl Session {
         (!self.menu.new_masks_unclipped, self.menu.new_masks_inverted)
     }
 
-    /// The Transparency panel's values for the selection, or for the object whose mask is being
-    /// edited (`transparency.info` without ids).
+    /// The Transparency panel's values for the selection or for the object whose mask is being
+    /// edited. An active type-path row supplies matched row values, with mixed values absent.
+    /// A selected dynamic symbol part supplies its opacity and blend mode.
     pub fn transparency_info(&self) -> TransparencyInfo {
         match (self.active(), transparency_targets(self, &Value::Null)) {
-            (Some(st), Ok(ids)) => TransparencyInfo::of(&st.doc, ids),
+            (Some(st), Ok(ids)) => {
+                let points = self.mesh_points_picked();
+                let mut info = TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points);
+                if st.doc.mask_edit.is_none()
+                    && let Some(part) = st.selected_symbol_part()
+                {
+                    info.opacity = Some((f64::from(part.opacity) * 10_000.0).round() / 100.0);
+                    info.blend = Some(part.blend);
+                }
+                if st.doc.mask_edit.is_none() && st.selection.is_type_paths() {
+                    let values: Vec<_> = self
+                        .appearance_item()
+                        .and_then(|index| super::typepath::rows(self, &st.selection.objects, index, "transparency.info").ok())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(id, index)| {
+                            let NodeKind::Text(t) = &st.doc.node(id)?.kind else { return None };
+                            let item = t.type_path_paint.as_deref()?.items.get(index)?;
+                            Some(((f64::from(item.opacity()) * 10_000.0).round() as i64, item.blend()))
+                        })
+                        .collect();
+                    info.opacity = values
+                        .first()
+                        .filter(|(opacity, _)| values.iter().all(|(other, _)| other == opacity))
+                        .map(|(opacity, _)| *opacity as f64 / 100.0);
+                    info.blend = values.first().filter(|(_, blend)| values.iter().all(|(_, other)| other == blend)).map(|(_, blend)| *blend);
+                }
+                info
+            }
             _ => TransparencyInfo::default(),
         }
+    }
+
+    /// The first object shown in the Transparency panel's mask row.
+    pub fn transparency_target(&self) -> Option<NodeId> {
+        mask_targets(self, &Value::Null).ok()?.first().copied()
     }
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let i = TransparencyInfo::of(&st.doc, transparency_targets(s, p)?);
+    // Without non-null `ids` or `id`, the values `transparency.set` without them edits: those of the panel,
+    // whose picked mesh points and selected dynamic symbol part take the opacity (and the part the
+    // blend mode).
+    let named = ["ids", "id"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
+    let i = if !named {
+        s.transparency_info()
+    } else {
+        let ids = transparency_targets(s, p)?;
+        let points = super::paint::picked_mesh_points_of(s, &ids);
+        TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points)
+    };
     Ok(json!({
         "ids": i.ids.iter().map(|id| id.0).collect::<Vec<_>>(),
         "opacity": i.opacity,
@@ -392,7 +579,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn mask_info(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let v: Vec<Value> = nodes_of(d, &transparency_targets(s, p)?)
+    let v: Vec<Value> = nodes_of(d, &mask_targets(s, p)?)
         .into_iter()
         .filter_map(|n| {
             let m = n.extras().mask.as_deref()?;
@@ -407,101 +594,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn session_with_two() -> (Session, u64, u64) {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-        let a = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-        let b = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 100})).unwrap()["id"].as_u64().unwrap();
-        (s, a, b)
-    }
+    include!("../tests/support/cmd/opacitymask/tests.rs");
 
-    fn select(s: &mut Session, ids: &[u64]) {
-        s.execute("select.set", &json!({ "ids": ids })).unwrap();
-    }
-
+    /// Make Opacity Mask's check sorts the selection for its outermost objects only when the selection has one
+    /// subject root; with several roots it is enabled without that sort.
     #[test]
-    fn make_moves_top_object_into_mask() {
+    fn the_make_check_sorts_only_a_selection_with_one_root() {
         let (mut s, a, b) = session_with_two();
+        let found = || OUTERMOST_FOUND.get();
         select(&mut s, &[a, b]);
-        let r = s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
-        assert_eq!(r["id"].as_u64(), Some(a));
-        assert_eq!(r["editing"], false);
-        let d = &s.doc().unwrap().doc;
-        assert!(d.node(NodeId(b)).is_none(), "mask art left the layer tree");
-        let m = d.node(NodeId(a)).unwrap().extras().mask.as_deref().unwrap();
-        assert!(m.clip && m.linked && !m.invert && !m.disabled);
-        assert_eq!(m.art.id, NodeId(b));
-    }
-
-    #[test]
-    fn make_groups_several_objects() {
-        let (mut s, a, b) = session_with_two();
-        let c = s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-        select(&mut s, &[a, b, c]);
-        let g = s.execute("transparency.makeOpacityMask", &json!({"clip": false})).unwrap()["id"].as_u64().unwrap();
-        let d = &s.doc().unwrap().doc;
-        let n = d.node(NodeId(g)).unwrap();
-        assert_eq!(n.children().unwrap().len(), 2);
-        assert!(!n.extras().mask.as_ref().unwrap().clip);
-    }
-
-    #[test]
-    fn release_restores_mask_art_and_undo_restores_mask() {
-        let (mut s, a, b) = session_with_two();
-        select(&mut s, &[a, b]);
-        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
-        s.execute("transparency.releaseOpacityMask", &json!({})).unwrap();
-        let st = s.doc().unwrap();
-        assert!(st.doc.node(NodeId(a)).unwrap().extras().mask.is_none());
-        assert_eq!(st.selection.len(), 2);
-        assert_eq!(st.doc.layers[0].children().unwrap().len(), 2);
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert!(s.doc().unwrap().doc.node(NodeId(a)).unwrap().extras().mask.is_some());
-    }
-
-    #[test]
-    fn flags_and_linking() {
-        let (mut s, a, b) = session_with_two();
-        select(&mut s, &[a, b]);
-        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
-        s.execute("transparency.setOpacityMask", &json!({"invert": true, "clip": false})).unwrap();
-        s.execute("transparency.disableOpacityMask", &json!({})).unwrap();
-        s.execute("transparency.unlinkOpacityMask", &json!({})).unwrap();
-        let info = s.execute("transparency.opacityMaskInfo", &json!({})).unwrap();
-        assert_eq!(info[0]["invert"], true);
-        assert_eq!(info[0]["clip"], false);
-        assert_eq!(info[0]["disabled"], true);
-        assert_eq!(info[0]["linked"], false);
-        // Unlinked: moving the object leaves the mask art where it was.
-        let before = s.doc().unwrap().doc.node(NodeId(a)).unwrap().extras().mask.as_ref().unwrap().art.clone();
-        s.execute("object.move", &json!({"dx": 30, "dy": 0})).unwrap();
-        let after = s.doc().unwrap().doc.node(NodeId(a)).unwrap().extras().mask.as_ref().unwrap().art.clone();
-        assert_eq!(before.geometric_bounds(), after.geometric_bounds());
-        s.execute("transparency.linkOpacityMask", &json!({})).unwrap();
-        s.execute("object.move", &json!({"dx": 30, "dy": 0})).unwrap();
-        let moved = s.doc().unwrap().doc.node(NodeId(a)).unwrap().extras().mask.as_ref().unwrap().art.clone();
-        assert!((moved.geometric_bounds().unwrap().x0 - after.geometric_bounds().unwrap().x0 - 30.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn new_masks_clipping_toggle() {
-        let (mut s, a, b) = session_with_two();
-        assert_eq!(s.execute("transparency.toggleNewMasksClipping", &json!({})).unwrap()["value"], false);
-        select(&mut s, &[a, b]);
-        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
-        assert!(!s.doc().unwrap().doc.node(NodeId(a)).unwrap().extras().mask.as_ref().unwrap().clip);
-        s.execute("transparency.toggleNewMasksInverted", &json!({})).unwrap();
-        assert_eq!(s.new_mask_defaults(), (false, true));
-    }
-
-    #[test]
-    fn masks_survive_native_round_trip() {
-        let (mut s, a, b) = session_with_two();
-        select(&mut s, &[a, b]);
-        s.execute("transparency.makeOpacityMask", &json!({"invert": true})).unwrap();
-        let d = s.doc().unwrap().doc.clone();
-        let bytes = vectorz_format::save(&d, false);
-        let back = vectorz_format::load(&bytes).unwrap();
-        assert_eq!(back.node(NodeId(a)).unwrap().extras().mask, d.node(NodeId(a)).unwrap().extras().mask);
+        let before = found();
+        assert_eq!(can_make(&s), Ok(()));
+        assert_eq!(found(), before, "two roots: no paint-order sort");
+        select(&mut s, &[a]);
+        assert_eq!(can_make(&s), Ok(()));
+        assert_eq!(found(), before + 1, "one root: the outermost objects are found");
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(can_make(&s), Ok(()));
+        assert_eq!(found(), before + 1, "no roots: no sort");
     }
 }

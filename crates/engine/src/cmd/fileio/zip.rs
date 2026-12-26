@@ -1,26 +1,38 @@
-//! A store-only (uncompressed) ZIP archive: several exported files as one download. The files are
-//! already compressed (PNG, JPEG, PDF…), so storing them keeps the archive fast to write and read.
+//! ZIP archives: several exported files as one download. [`store`] writes them uncompressed, and
+//! [`deflate`] deflates each file that gets smaller and stores the others.
 //!
 //! [`Archive`] reads the files of a ZIP archive, stored or deflated, as PKWARE's APPNOTE.TXT
 //! describes the format (<https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>).
 
-use std::io::Read as _;
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 
 use flate2::Crc;
 
 /// The DOS date of every entry: 1980-01-01, the earliest a ZIP date can say (no clock on the web,
 /// and a fixed date keeps archives of the same files identical).
 const DOS_DATE: u16 = (1 << 5) | 1;
+/// The MS-DOS time and date [`store`] gives every entry: midnight on [`DOS_DATE`].
+pub const FIXED_TIME: (u16, u16) = (0, DOS_DATE);
 /// General purpose flag: file names are UTF-8.
 const UTF8_NAMES: u16 = 1 << 11;
 /// Version needed to extract: 2.0.
 const VERSION: u16 = 20;
+/// How many bytes of a file [`deflate`] compresses between two calls of its `stop`: 1 MiB.
+pub const DEFLATE_CHUNK: usize = 1 << 20;
 
 /// The archive of `files` (`(name, bytes)`; `/` separates folders in a name), stored without
-/// compression. Fails past the limits of a ZIP without its 64-bit extension (65535 files, 4 GB).
+/// compression. Fails past the limits of a ZIP without its 64-bit extension (65534 files, 4 GB; 65535 is the ZIP64 marker).
 pub fn store<N: AsRef<str>, B: AsRef<[u8]>>(files: &[(N, B)]) -> Result<Vec<u8>, String> {
-    let too_big = || "too much to zip: at most 65535 files and 4 GB".to_string();
-    let count = u16::try_from(files.len()).map_err(|_| too_big())?;
+    store_aligned(files, 1)
+}
+
+/// [`store`], with each file's data starting at a multiple of `align` bytes from the start of the
+/// archive (USDZ asks for 64): a padding block in the local header's extra field (header id
+/// 0x1986) moves it there.
+pub fn store_aligned<N: AsRef<str>, B: AsRef<[u8]>>(files: &[(N, B)], align: usize) -> Result<Vec<u8>, String> {
+    let too_big = || "too much to zip: at most 65534 files and 4 GB".to_string();
+    let count = u16::try_from(files.len()).ok().filter(|&c| c != u16::MAX).ok_or_else(too_big)?;
     let mut out = Vec::with_capacity(files.iter().map(|(n, b)| 76 + 2 * n.as_ref().len() + b.as_ref().len()).sum::<usize>() + 22);
     let mut central = Vec::new();
     for (name, bytes) in files {
@@ -43,8 +55,21 @@ pub fn store<N: AsRef<str>, B: AsRef<[u8]>>(files: &[(N, B)]) -> Result<Vec<u8>,
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&shared);
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+        // The data would start after the header (30 bytes) and the name; a padding block of at
+        // least its own 4-byte header moves it to the boundary.
+        let start = out.len() + 2 + name.len();
+        let mut pad = if align > 1 { (align - start % align) % align } else { 0 };
+        if pad > 0 && pad < 4 {
+            pad += align;
+        }
+        let pad_len = u16::try_from(pad).map_err(|_| format!("cannot align zip entries to {align} bytes"))?;
+        out.extend_from_slice(&pad_len.to_le_bytes()); // extra field length
         out.extend_from_slice(name);
+        if pad > 0 {
+            out.extend_from_slice(&0x1986u16.to_le_bytes());
+            out.extend_from_slice(&(pad_len - 4).to_le_bytes());
+            out.resize(out.len() + pad - 4, 0);
+        }
         out.extend_from_slice(bytes);
         // Central directory record.
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
@@ -67,6 +92,63 @@ pub fn store<N: AsRef<str>, B: AsRef<[u8]>>(files: &[(N, B)]) -> Result<Vec<u8>,
     out.extend_from_slice(&central_len.to_le_bytes());
     out.extend_from_slice(&start.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // comment length
+    Ok(out)
+}
+
+/// The archive of `files` (`(name, bytes)`; `/` separates folders in a name), each deflated, or
+/// stored when deflating doesn't make it smaller, every entry dated `(time, date)` (MS-DOS format).
+/// Fails past the same limits as [`store`]. `stop` is asked before each [`DEFLATE_CHUNK`] bytes are
+/// deflated; when it answers true, the archive is dropped and an error returned.
+pub fn deflate<N: AsRef<str>, B: AsRef<[u8]>>(files: &[(N, B)], (time, date): (u16, u16), stop: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+    let too_big = || "too much to zip: at most 65534 files and 4 GB".to_string();
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, bytes) in files {
+        let (name, bytes) = (name.as_ref(), bytes.as_ref());
+        let mut crc = Crc::new();
+        crc.update(bytes);
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        for chunk in bytes.chunks(DEFLATE_CHUNK) {
+            if stop() {
+                return Err("stopped before the archive was finished".into());
+            }
+            enc.write_all(chunk).map_err(|e| e.to_string())?;
+        }
+        let deflated = enc.finish().map_err(|e| e.to_string())?;
+        let (method, data): (u16, &[u8]) = if deflated.len() < bytes.len() { (8, &deflated) } else { (0, bytes) };
+        let offset = u32::try_from(out.len()).map_err(|_| too_big())?;
+        let (packed, size) = (u32::try_from(data.len()).map_err(|_| too_big())?, u32::try_from(bytes.len()).map_err(|_| too_big())?);
+        let name_len = u16::try_from(name.len()).map_err(|_| format!("file name too long to zip: {name}"))?;
+        // Version 2.0, UTF-8 names, method, time, date, CRC-32, sizes, name length, no extra field.
+        let common =
+            [&VERSION.to_le_bytes()[..], &UTF8_NAMES.to_le_bytes(), &method.to_le_bytes(), &time.to_le_bytes(), &date.to_le_bytes()].concat();
+        let sums = [crc.sum().to_le_bytes(), packed.to_le_bytes(), size.to_le_bytes()].concat();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&common);
+        out.extend_from_slice(&sums);
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&VERSION.to_le_bytes());
+        central.extend_from_slice(&common);
+        central.extend_from_slice(&sums);
+        central.extend_from_slice(&name_len.to_le_bytes());
+        // No extra field or comment, disk 0, no attributes.
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let count = u16::try_from(files.len()).ok().filter(|&c| c != u16::MAX).ok_or_else(too_big)?;
+    let (start, len) = (u32::try_from(out.len()).map_err(|_| too_big())?, u32::try_from(central.len()).map_err(|_| too_big())?);
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&start.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
     Ok(out)
 }
 
@@ -109,6 +191,10 @@ struct Entry {
 pub struct Archive<'a> {
     zip: &'a [u8],
     entries: Vec<Entry>,
+    /// The number in `entries` of the first file of each name, in ASCII lowercase.
+    names: HashMap<String, usize>,
+    /// The bytes of the central directory's file records, when the directory ends at its end record.
+    directory: Option<usize>,
 }
 
 impl<'a> Archive<'a> {
@@ -154,17 +240,51 @@ impl<'a> Archive<'a> {
             });
             at = name_at.checked_add(name_len + extra + comment).ok_or_else(damaged)?;
         }
-        Ok(Self { zip, entries })
+        let mut names = HashMap::with_capacity(count);
+        for (i, e) in entries.iter().enumerate() {
+            names.entry(e.name.to_ascii_lowercase()).or_insert(i);
+        }
+        let start = start as usize;
+        let joined = u32_at(end + 12).and_then(|size| start.checked_add(size as usize)) == Some(end);
+        Ok(Self { zip, entries, names, directory: joined.then_some(at - start) })
+    }
+
+    /// The bytes of the records that list the archive's files: what listing the archive again
+    /// goes through. `None` when the archive says that its list of files doesn't end where its end
+    /// record starts: another reader may then find another list.
+    pub fn directory_size(&self) -> Option<usize> {
+        self.directory
+    }
+
+    /// The bytes by which the archive's files are larger packed than unpacked, added up.
+    pub fn padding(&self) -> u64 {
+        self.entries.iter().map(|e| e.packed.saturating_sub(e.size) as u64).sum()
     }
 
     /// The file `name`, matched in any ASCII case.
     fn entry(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+        self.entries.get(*self.names.get(&name.to_ascii_lowercase())?)
     }
 
     /// Does the archive hold the file `name` (in any ASCII case)?
     pub fn contains(&self, name: &str) -> bool {
         self.entry(name).is_some()
+    }
+
+    /// The size the file `name` (in any ASCII case) unpacks to, as the archive gives it.
+    pub fn size(&self, name: &str) -> Option<usize> {
+        self.entry(name).map(|e| e.size)
+    }
+
+    /// The size the first file named exactly `name` unpacks to, as the archive gives it.
+    pub fn exact_size(&self, name: &str) -> Option<usize> {
+        self.entries.iter().find(|e| e.name == name).map(|e| e.size)
+    }
+
+    /// The most bytes that reading the file `name` (in any ASCII case) goes through, packed or
+    /// unpacked, when it unpacks to the size the archive gives it.
+    pub fn work(&self, name: &str) -> Option<usize> {
+        self.entry(name).map(|e| e.size.max(e.packed))
     }
 
     /// The bytes of the file `name` (matched in any ASCII case; None: the archive has no such
@@ -209,8 +329,8 @@ impl<'a> Archive<'a> {
     }
 }
 
-/// The entries of a store-only archive written by [`store`] (read through its central directory,
-/// checking every CRC) → `(name, bytes)`.
+/// The entries of an archive written by [`store`] or [`deflate`] (read through its central
+/// directory, checking every CRC and size) → `(name, bytes)`.
 #[cfg(test)]
 pub fn entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let u16_at = |at: usize| zip.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or("truncated");
@@ -223,10 +343,12 @@ pub fn entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut at = u32_at(end + 16)? as usize;
     let mut out = vec![];
     for _ in 0..count {
-        if u32_at(at)? != 0x0201_4b50 || u16_at(at + 10)? != 0 {
-            return Err("not a stored central record".into());
+        let method = u16_at(at + 10)?;
+        if u32_at(at)? != 0x0201_4b50 || (method != 0 && method != 8) {
+            return Err("not a stored or deflated central record".into());
         }
-        let (crc, size, name_len) = (u32_at(at + 16)?, u32_at(at + 20)? as usize, u16_at(at + 28)? as usize);
+        let (crc, packed, name_len) = (u32_at(at + 16)?, u32_at(at + 20)? as usize, u16_at(at + 28)? as usize);
+        let size = u32_at(at + 24)? as usize;
         let extra = u16_at(at + 30)? as usize + u16_at(at + 32)? as usize;
         let local = u32_at(at + 42)? as usize;
         let name = String::from_utf8(zip.get(at + 46..at + 46 + name_len).ok_or("truncated")?.to_vec()).map_err(|e| e.to_string())?;
@@ -234,14 +356,64 @@ pub fn entries(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             return Err(format!("{name}: no local header"));
         }
         let data = local + 30 + u16_at(local + 26)? as usize + u16_at(local + 28)? as usize;
-        let bytes = zip.get(data..data + size).ok_or("truncated")?.to_vec();
+        let data = zip.get(data..data + packed).ok_or("truncated")?;
+        let bytes = if method == 8 {
+            let mut inflated = Vec::new();
+            flate2::read::DeflateDecoder::new(data).read_to_end(&mut inflated).map_err(|e| format!("{name}: {e}"))?;
+            inflated
+        } else {
+            data.to_vec()
+        };
         let mut c = Crc::new();
         c.update(&bytes);
-        if c.sum() != crc {
-            return Err(format!("{name}: CRC mismatch"));
+        if c.sum() != crc || bytes.len() != size {
+            return Err(format!("{name}: CRC or size mismatch"));
         }
         out.push((name, bytes));
         at += 46 + name_len + extra;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    /// Names match in any ASCII case, and the first of two files with one name is read.
+    #[test]
+    fn the_first_file_of_a_name_is_read_in_any_ascii_case() {
+        let zip = store(&[("a/File.xml", "first"), ("A/file.XML", "second"), ("a/Ü.xml", "third")]).unwrap();
+        let archive = Archive::open(&zip, 8).unwrap();
+        for name in ["a/File.xml", "A/FILE.XML", "a/file.xml"] {
+            assert_eq!(archive.read(name, 8), Ok(Some(b"first".to_vec())), "{name}");
+        }
+        assert_eq!(archive.size("A/Ü.XML"), Some(5));
+        assert!(!archive.contains("a/ü.xml"));
+    }
+
+    /// The directory's size is the one the archive's end record gives, 10 bytes from its end.
+    #[test]
+    fn the_directory_size_is_the_one_the_archive_records() {
+        for files in [&[("a.txt", "first")][..], &[("a.txt", "first"), ("a longer name.txt", "")], &[]] {
+            let zip = store(files).unwrap();
+            let recorded = zip.last_chunk::<10>().and_then(|end| end.first_chunk::<4>()).copied().map(u32::from_le_bytes);
+            assert_eq!(Archive::open(&zip, 8).unwrap().directory_size(), Some(recorded.unwrap() as usize));
+        }
+        // A byte between the list and the end record.
+        let mut zip = store(&[("a.txt", "first")]).unwrap();
+        zip.insert(zip.len() - 22, 0);
+        assert_eq!(Archive::open(&zip, 8).unwrap().directory_size(), None);
+    }
+
+    /// Only what a file is larger packed than unpacked counts, for each file.
+    #[test]
+    fn the_padding_is_what_files_are_larger_packed() {
+        assert_eq!(Archive::open(&store(&[("a", "first"), ("b", "second")]).unwrap(), 8).unwrap().padding(), 0);
+        let mut zip = deflate(&[("a", &[0; 100][..]), ("b", b"second")], FIXED_TIME, || false).unwrap();
+        assert_eq!(Archive::open(&zip, 8).unwrap().padding(), 0, "a file that packs smaller takes nothing off");
+        // The size of the last file, 24 bytes into its record: a 46-byte header and a 1-byte name.
+        let at = zip.len() - 22 - 47 + 24;
+        zip[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(Archive::open(&zip, 8).unwrap().padding(), 4);
+    }
 }

@@ -1,0 +1,63 @@
+[package]
+name = "vectorz-engine-tests-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorZ engine tests that use only the engine's public API: commands, selection, history, plug-ins and scripts"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["bundled-fonts"]
+# Runs the tests that need the bundled fonts, as vectorz-engine's feature of this name does.
+# vectorz-testkit turns the engine's feature on, so the fonts are always there.
+bundled-fonts = []
+
+# The crate holds only tests, so everything it links is a dev-dependency.
+[dev-dependencies]
+# The features of these crates are the ones vectorz-engine's own tests build with. Every
+# vectorz-engine-tests crate has the same list, also of the crates only another one uses, so
+# that the engine builds once for all of them, tested alone or together.
+vectorz-engine = { workspace = true, features = ["default"] }
+vectorz-affinity = { workspace = true, features = ["synth"] }
+vectorz-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
+vectorz-eps = { workspace = true, features = ["work-count"] }
+vectorz-freehand = { workspace = true, features = ["synth"] }
+vectorz-pdf = { workspace = true, features = ["read-count"] }
+vectorz-plugins = { workspace = true, features = ["test-steady"] }
+vectorz-text = { workspace = true, features = ["test-fonts"] }
+craft-cdr = { workspace = true, features = ["synth"] }
+craft-zip = { workspace = true, features = ["lenient"] }
+
+vectorz-engine-test-support = { workspace = true }
+vectorz-apischema = { workspace = true }
+vectorz-brush = { workspace = true }
+vectorz-cad = { workspace = true }
+vectorz-color = { workspace = true }
+vectorz-format = { workspace = true }
+vectorz-js = { workspace = true }
+vectorz-render = { workspace = true }
+vectorz-scriptcheck = { workspace = true }
+vectorz-svg = { workspace = true }
+vectorz-testkit = { workspace = true }
+vectorz-tools = { workspace = true }
+vectorz-trace = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+image = { workspace = true }
+kurbo = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+wat = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["std", "process", "fs"] }
+
+# The files of other crates that this crate compiles or its tests read, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/engine/src/tests/support", "crates/plugins/tests/fixtures/desaturate.wasm"]
