@@ -1,0 +1,42 @@
+[package]
+name = "vectorz-addons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorZ's built-in add-ons below the engine: cutting, packaging, print marks, cleanup, color masks and path tools"
+
+[lints]
+workspace = true
+
+[features]
+# The counters and internals that the engine's tests of the add-on commands read.
+test-access = []
+
+[dependencies]
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-pathops = { workspace = true }
+image = { workspace = true }
+serde_json = { workspace = true }
+vectorz-brush = { workspace = true }
+vectorz-color = { workspace = true }
+vectorz-cut = { workspace = true }
+vectorz-doc = { workspace = true }
+vectorz-engine-art = { workspace = true }
+vectorz-engine-base = { workspace = true }
+vectorz-graph = { workspace = true }
+vectorz-import = { workspace = true }
+vectorz-render = { workspace = true }
+vectorz-svg = { workspace = true }
+vectorz-text = { workspace = true }
+vectorz-three-d = { workspace = true }
+vectorz-tools = { workspace = true }
+vectorz-trace = { workspace = true }
+
+[dev-dependencies]
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorz-addons = { path = ".", features = ["test-access"] }
+vectorz-engine-art = { workspace = true, features = ["test-counts"] }
+vectorz-graph = { workspace = true, features = ["test-access"] }
+vectorz-import = { workspace = true, features = ["test-access"] }

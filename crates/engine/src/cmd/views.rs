@@ -1,36 +1,123 @@
 //! View → New View… / Edit Views…: saved views stored in the document; per-document view
-//! toggles (Show Transparency Grid).
+//! toggles (Show Transparency Grid); the Character panel's Snap to Glyph options; the Pixel
+//! Snapping Options.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
+use vectorz_apischema::{Bound, Param, ParamSchema, Type, Writes};
 use vectorz_doc::SavedView;
-use vectorz_geom::Point;
 
-use super::*;
+use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_req, finite_numbers, has_doc, str_param, switch_or};
 
-/// Illustrator keeps up to 25 views per document.
-pub const MAX_VIEWS: usize = 25;
+// The parameter schemas. Each command's params text is the text its schema writes
+// (`ParamSchema::params_text`), which a test in `crate::schemas` checks.
+
+static CAPS_LOCK: ParamSchema = ParamSchema::new(
+    &[Param::new("on", Type::Boolean).optional()],
+    "set or read the Caps Lock state the desktop app reports; while it is on, the drawing tools show the precise crosshair, and Use Precise Cursors keeps its saved value",
+)
+.returns("{on}")
+.writes(Writes::Session);
+
+static NEW_VIEW: ParamSchema = ParamSchema::new(
+    &[
+        Param::new("name", Type::String).default_note("the first free \"View N\"").null_omitted(),
+        Param::new("center", Type::Point),
+        Param::new("zoom", Type::Number { min: Some(Bound::Exclusive(0.0)), max: None, unit: None }).doc("1 = 100%"),
+        Param::new("rotation", Type::Number { min: None, max: None, unit: Some("deg") })
+            .defaults_to("0")
+            .doc("clockwise on screen, as view.rotate turns the view"),
+    ],
+    "save a view in the document (the app fills in the current one; at most 25, names up to 255 characters, each name once)",
+)
+.returns("{name, index}");
+
+/// One rename or delete of Edit Views….
+const VIEW_EDIT: &[Param] = &[
+    Param::new("name", Type::String),
+    Param::new("newName", Type::String).optional().null_omitted(),
+    Param::new("delete", Type::Boolean).optional().null_omitted(),
+];
+
+static EDIT_VIEWS: ParamSchema = ParamSchema::new(
+    &[
+        Param::new("name", Type::String).optional().null_omitted(),
+        Param::new("newName", Type::String).optional().null_omitted().doc("rename"),
+        Param::new("delete", Type::Boolean).optional().null_omitted(),
+        Param::new("edits", Type::Array(&Type::Object(VIEW_EDIT))).optional().null_omitted().doc("instead of name"),
+    ],
+    "rename or delete saved views, all in one undo step; names are those before the edit and must stay unique; no params → {views}",
+);
+
+static LIST_VIEWS: ParamSchema =
+    ParamSchema::new(&[], "").returns("{views: [{name, center, zoom, rotation (degrees clockwise)}]}").writes(Writes::Nothing);
+
+static TRANSPARENCY_GRID: ParamSchema = ParamSchema::new(
+    &[Param::new("on", Type::Boolean).default_note("toggle").null_omitted()],
+    "show the transparency grid behind the active document's artboards (each document has its own setting)",
+)
+.returns("{on}")
+.writes(Writes::Session);
+
+static GLYPH_SNAP: ParamSchema = ParamSchema::new(
+    &[
+        Param::new("baseline", Type::Boolean).optional(),
+        Param::new("xHeight", Type::Boolean).optional(),
+        Param::new("bounds", Type::Boolean).optional(),
+        Param::new("proximity", Type::Boolean).optional(),
+        Param::new("angular", Type::Boolean).optional(),
+        Param::new("anchors", Type::Boolean).optional(),
+    ],
+    "the Character panel's Snap to Glyph options, kept in the preferences (the glyphSnap group, all on by default): which guides View › Snap to Glyph gives: the baseline and x-height of a single line of type, Glyph Bounds (each glyph's edges), Proximity Guides (both edges of each character's width), Angular Guides (a glyph's slanted strokes, and every guide of rotated type) and the glyphs' anchor points; {} reads them",
+)
+.returns("the options")
+.writes(Writes::Preferences);
+
+static PIXEL_SNAP: ParamSchema = ParamSchema::new(
+    &[
+        Param::new("drawing", Type::Boolean).optional(),
+        Param::new("moving", Type::Boolean).optional(),
+        Param::new("scaling", Type::Boolean).optional(),
+    ],
+    "the Pixel Snapping Options, kept in the preferences (the pixelSnap group, all on by default): which edits View › Snap to Pixel lands on whole pixels: drawing (the points the drawing tools place, the rulers' origin and measured points), moving (the selection, its anchors and segments, artboards and ruler guides moved, and the Rotate, Reflect and Shear tools' drags) and scaling (the edges a bounding-box, Free Transform, artboard or slice handle drags, and the Scale tool's drag); an edit whose option is off snaps as it does with Snap to Pixel off; {} reads them",
+)
+.returns("the options")
+.writes(Writes::Preferences)
+.since(4);
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            query "view.capsLock",
+            "Caps Lock Cursor State",
+            [],
+            None,
+            "{on?: bool} set or read the Caps Lock state the desktop app reports; while it is on, the drawing tools show the precise crosshair, and Use Precise Cursors keeps its saved value → {on}",
+            always,
+            caps_lock,
+            schema: &CAPS_LOCK
+        ),
         cmd!(
             "view.saved.new",
             "New View…",
             ["View"],
             None,
-            "{name?, center: [x, y], zoom: (1 = 100%), rotation?: deg} save a view (the app fills in the current one) → {name, index}",
+            "{name?: string (default: the first free \"View N\"), center: [x, y], zoom: number > 0 (1 = 100%), rotation?: number deg (default: 0) (clockwise on screen, as view.rotate turns the view)} save a view in the document (the app fills in the current one; at most 25, names up to 255 characters, each name once) → {name, index}",
             has_doc,
-            new_view
+            new_view,
+            schema: &NEW_VIEW
         ),
         cmd!(
             "view.saved.edit",
             "Edit Views…",
             ["View"],
             None,
-            "{name, newName?, delete?: bool} rename or delete a saved view; no params → {views}",
-            has_doc,
-            edit_views
+            "{name?: string, newName?: string (rename), delete?: bool, edits?: [{name: string, newName?: string, delete?: bool}…] (instead of name)} rename or delete saved views, all in one undo step; names are those before the edit and must stay unique; no params → {views}",
+            has_views,
+            edit_views,
+            schema: &EDIT_VIEWS
         ),
-        cmd!(query "view.saved.list", "Saved Views", [], None, "{} → {views: [{name, center, zoom, rotation}]}", has_doc, list_views),
+        cmd!(query "view.saved.list", "Saved Views", [], None, "{} → {views: [{name, center, zoom, rotation (degrees clockwise)}]}", has_doc, list_views, schema: &LIST_VIEWS),
         cmd!(
             query "view.transparencyGrid",
             "Show Transparency Grid",
@@ -38,14 +125,56 @@ pub fn specs() -> Vec<CommandSpec> {
             Some("Cmd+Shift+D"),
             "{on?: bool (default: toggle)} show the transparency grid behind the active document's artboards (each document has its own setting) → {on}",
             has_doc,
-            transparency_grid
+            transparency_grid,
+            schema: &TRANSPARENCY_GRID
+        ),
+        cmd!(
+            query "view.snapToGlyph.options",
+            "Snap to Glyph Options",
+            [],
+            None,
+            "{baseline?: bool, xHeight?: bool, bounds?: bool, proximity?: bool, angular?: bool, anchors?: bool} the Character panel's Snap to Glyph options, kept in the preferences (the glyphSnap group, all on by default): which guides View › Snap to Glyph gives: the baseline and x-height of a single line of type, Glyph Bounds (each glyph's edges), Proximity Guides (both edges of each character's width), Angular Guides (a glyph's slanted strokes, and every guide of rotated type) and the glyphs' anchor points; {} reads them → the options",
+            always,
+            glyph_snap_options,
+            schema: &GLYPH_SNAP
+        ),
+        cmd!(
+            query "view.snapToPixel.options",
+            "Pixel Snapping Options",
+            [],
+            None,
+            "{drawing?: bool, moving?: bool, scaling?: bool} the Pixel Snapping Options, kept in the preferences (the pixelSnap group, all on by default): which edits View › Snap to Pixel lands on whole pixels: drawing (the points the drawing tools place, the rulers' origin and measured points), moving (the selection, its anchors and segments, artboards and ruler guides moved, and the Rotate, Reflect and Shear tools' drags) and scaling (the edges a bounding-box, Free Transform, artboard or slice handle drags, and the Scale tool's drag); an edit whose option is off snaps as it does with Snap to Pixel off; {} reads them → the options",
+            always,
+            pixel_snap_options,
+            schema: &PIXEL_SNAP
         ),
     ]
 }
 
+fn glyph_snap_options(s: &mut Session, p: &Value) -> Result<Value> {
+    s.prefs.glyph_snap = s.prefs.glyph_snap.merged(p).map_err(|e| bad("view.snapToGlyph.options", e))?;
+    Ok(json!(s.prefs.glyph_snap))
+}
+
+fn pixel_snap_options(s: &mut Session, p: &Value) -> Result<Value> {
+    s.prefs.pixel_snap = s.prefs.pixel_snap.merged(p).map_err(|e| bad("view.snapToPixel.options", e))?;
+    Ok(json!(s.prefs.pixel_snap))
+}
+
+fn caps_lock(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(on) = p.get("on") {
+        s.caps_lock = on.as_bool().ok_or_else(|| bad("view.capsLock", "on must be true or false"))?;
+        // A preview leaves the set flag as it was.
+        if !s.previewing {
+            s.caps_lock_set = true;
+        }
+    }
+    Ok(json!({ "on": s.caps_lock }))
+}
+
 fn transparency_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
-    st.transparency_grid = p.get("on").and_then(Value::as_bool).unwrap_or(!st.transparency_grid);
+    st.transparency_grid = switch_or(p, "on", !st.transparency_grid, "view.transparencyGrid")?;
     Ok(json!({ "on": st.transparency_grid }))
 }
 
@@ -66,12 +195,12 @@ fn new_view(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
     };
     let st = s.doc()?;
-    if st.doc.views.len() >= MAX_VIEWS {
-        return Err(bad(C, format!("a document keeps at most {MAX_VIEWS} views")));
+    if st.doc.views.len() >= SavedView::MAX {
+        return Err(bad(C, format!("a document keeps at most {} views", SavedView::MAX)));
     }
-    let name = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => n.to_string(),
-        None => (1..).map(|i| format!("View {i}")).find(|n| !st.doc.views.iter().any(|v| &v.name == n)).unwrap_or_default(),
+    let name = match str_param(p, "name").and_then(SavedView::clean_name) {
+        Some(n) => n,
+        None => SavedView::default_name(&st.doc.views),
     };
     if st.doc.views.iter().any(|v| v.name == name) {
         return Err(bad(C, format!("a view named `{name}` exists")));
@@ -84,26 +213,60 @@ fn new_view(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name, "index": index }))
 }
 
+/// Edit Views… needs a document with at least one saved view.
+fn has_views(s: &Session) -> std::result::Result<(), String> {
+    let st = s.active().ok_or("no document open")?;
+    if st.doc.views.is_empty() { Err("no saved views".into()) } else { Ok(()) }
+}
+
 fn edit_views(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.saved.edit";
-    let Some(name) = str_param(p, "name") else { return list_views(s, p) };
-    let i = s.doc()?.doc.views.iter().position(|v| v.name == name).ok_or_else(|| bad(C, format!("no view named `{name}`")))?;
-    if bool_or(p, "delete", false) {
-        s.edit("Delete View", |d, _| {
-            d.views.remove(i);
+    let (edits, one) = match p.get("edits").and_then(Value::as_array) {
+        Some(list) => (list.as_slice(), false),
+        None if str_param(p, "name").is_some() => (std::slice::from_ref(p), true),
+        None => return list_views(s, p),
+    };
+    let before = s.doc()?.doc.views.clone();
+    // Edits name the views as they are now, so they don't depend on each other's order.
+    let mut after: Vec<Option<SavedView>> = before.iter().cloned().map(Some).collect();
+    for e in edits {
+        let name = str_param(e, "name").ok_or_else(|| bad(C, "missing name"))?;
+        let i = before.iter().position(|v| v.name == name).ok_or_else(|| bad(C, format!("no view named `{name}`")))?;
+        let Some(slot) = after.get_mut(i) else { continue };
+        if bool_or(e, "delete", false) {
+            *slot = None;
+        } else if let Some(v) = slot {
+            v.name = str_param(e, "newName").and_then(SavedView::clean_name).ok_or_else(|| bad(C, "give newName or delete"))?;
+        }
+    }
+    let after: Vec<SavedView> = after.into_iter().flatten().collect();
+    let mut names = std::collections::HashSet::with_capacity(after.len());
+    for v in &after {
+        if !names.insert(v.name.as_str()) {
+            return Err(bad(C, format!("a view named `{}` exists", v.name)));
+        }
+    }
+    // One rename or delete keeps the name of its step; several are one Edit Views step.
+    let deleted = after.len() < before.len();
+    let label = if !one {
+        "Edit Views"
+    } else if deleted {
+        "Delete View"
+    } else {
+        "Rename View"
+    };
+    let result = match (one, deleted) {
+        (true, true) => json!({ "deleted": str_param(p, "name") }),
+        (true, false) => json!({ "name": str_param(p, "newName").and_then(SavedView::clean_name) }),
+        (false, _) => json!({ "views": after }),
+    };
+    if before != after {
+        s.edit(label, |d, _| {
+            d.views = after;
             Ok(())
         })?;
-        return Ok(json!({ "deleted": name }));
     }
-    let new = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "give newName or delete"))?.to_string();
-    if s.doc()?.doc.views.iter().any(|v| v.name == new) {
-        return Err(bad(C, format!("a view named `{new}` exists")));
-    }
-    s.edit("Rename View", |d, _| {
-        d.views[i].name = new.clone();
-        Ok(())
-    })?;
-    Ok(json!({ "name": new }))
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -112,46 +275,18 @@ mod tests {
 
     use crate::Session;
 
-    /// Malformed dimensions are rejected rather than saving an arbitrary or partial viewport.
-    #[test]
-    fn saved_views_require_exact_finite_coordinates_and_rotation() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({})).unwrap();
-        let before = s.doc().unwrap().history.undo.len();
-        for params in [
-            json!({"center": [10], "zoom": 2}),
-            json!({"center": [10, 20, 30], "zoom": 2}),
-            json!({"center": [10, "bad"], "zoom": 2}),
-            json!({"center": [10, 20], "zoom": 2, "rotation": "bad"}),
-            json!({"center": [10, 20], "zoom": 2, "rotation": null}),
-        ] {
-            assert!(s.execute("view.saved.new", &params).is_err(), "accepted {params}");
-            assert!(s.doc().unwrap().doc.views.is_empty());
-            assert_eq!(s.doc().unwrap().history.undo.len(), before);
-        }
-        s.execute("view.saved.new", &json!({"center": [10, 20], "zoom": 2, "rotation": -15})).unwrap();
-        let views = &s.doc().unwrap().doc.views;
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].rotation, -15.0);
-    }
+    include!("../tests/support/cmd/views/tests.rs");
 
+    /// A command run by another command's implementation has its params checked against its schema
+    /// too, with nothing changed when they are refused.
     #[test]
-    fn save_rename_delete_views() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({})).unwrap();
-        let v = s.execute("view.saved.new", &json!({"center": [100, 200], "zoom": 2.0})).unwrap();
-        assert_eq!(v["name"], json!("View 1"));
-        s.execute("view.saved.new", &json!({"name": "Logo", "center": [10, 20], "zoom": 4.0, "rotation": 15})).unwrap();
-        assert!(s.execute("view.saved.new", &json!({"name": "Logo", "center": [0, 0], "zoom": 1.0})).is_err());
-        assert!(s.execute("view.saved.new", &json!({"center": [0, 0], "zoom": 0})).is_err());
-        s.execute("view.saved.edit", &json!({"name": "View 1", "newName": "Overview"})).unwrap();
-        let l = s.execute("view.saved.list", &json!({})).unwrap();
-        assert_eq!(l["views"][0]["name"], json!("Overview"));
-        assert_eq!(l["views"][1]["rotation"], json!(15.0));
-        s.execute("view.saved.edit", &json!({"name": "Logo", "delete": true})).unwrap();
+    fn a_raw_run_is_checked_against_the_schema() {
+        let mut s = session_with_views(&[]);
+        let e = super::super::menucmds::run_raw(&mut s, "view.saved.new", &json!({"center": [0, 0], "zoom": -1})).unwrap_err().to_string();
+        assert!(e.contains("view.saved.new") && e.contains("`zoom` must be a number > 0, not -1"), "{e}");
+        assert!(s.doc().unwrap().doc.views.is_empty());
+        assert!(s.doc().unwrap().history.undo.is_empty());
+        super::super::menucmds::run_raw(&mut s, "view.saved.new", &json!({"center": [0, 0], "zoom": 1})).unwrap();
         assert_eq!(s.doc().unwrap().doc.views.len(), 1);
-        // Views travel with the file.
-        let bytes = vectorz_format::save_file(&s.doc().unwrap().doc);
-        assert_eq!(vectorz_format::load(&bytes).unwrap().views[0].name, "Overview");
     }
 }

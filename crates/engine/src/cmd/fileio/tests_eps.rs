@@ -5,204 +5,317 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn session(width: f64, height: f64, artboards: usize) -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": width, "height": height, "artboards": artboards})).unwrap();
-    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
-    s
-}
+include!("../../tests/support/cmd/fileio/tests_eps.rs");
 
-fn b64(v: &Value) -> Vec<u8> {
-    vectorz_format::base64_decode(v["dataBase64"].as_str().expect("dataBase64")).unwrap()
-}
-
-/// The PostScript of an EPS file (behind its preview header, if any).
-fn postscript(bytes: &[u8]) -> String {
-    String::from_utf8(vectorz_eps::sections(bytes).unwrap().0.to_vec()).unwrap()
-}
-
-fn dsc(ps: &str, key: &str) -> Option<String> {
-    let prefix = format!("%%{key}:");
-    ps.lines().find_map(|l| l.strip_prefix(&prefix)).map(|v| v.trim().to_string())
-}
-
-/// The first value of TIFF tag `tag` (a short or a long, in the first directory).
-fn tiff_tag(tiff: &[u8], tag: u16) -> Option<u32> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(tiff.get(at..at + 2)?.try_into().ok()?));
-    let dir = u32::from_le_bytes(tiff.get(4..8)?.try_into().ok()?) as usize;
-    let entry = (0..u16_at(dir)? as usize).map(|i| dir + 2 + i * 12).find(|e| u16_at(*e) == Some(tag))?;
-    match u16_at(entry + 2)? {
-        3 => u16_at(entry + 8).map(u32::from),
-        _ => Some(u32::from_le_bytes(tiff.get(entry + 8..entry + 12)?.try_into().ok()?)),
+/// The bounding box of type with a 10 pt stroke ends half the weight past its letters: room for the
+/// longest miter the stroke allows is not in it. Export Selection crops to the same art.
+#[test]
+fn the_bounding_box_of_stroked_type_ends_at_its_strokes() {
+    let mut s = session(400.0, 300.0, 1);
+    let id = s.execute("text.create", &json!({"x": 60, "y": 150, "text": "HOME", "size": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "style": "Bold"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let rect = |v: &[f64]| craft_geom::Rect::new(v[0], v[1], v[2], v[3]);
+    let boxes = |s: &mut Session| {
+        let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();
+        let eps: Vec<f64> = dsc(&postscript(&b64(&r)), "BoundingBox").unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+        let r = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap();
+        let b: Vec<f64> = r["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        [rect(&eps), craft_geom::Rect::new(b[0], b[1], b[0] + b[2], b[1] + b[3])]
+    };
+    let letters = boxes(&mut s);
+    s.execute("text.setStyle", &json!({"ids": [id], "stroke": "#000000", "strokeWidth": 10})).unwrap();
+    // The sides of a bounding box are whole points.
+    let (half, rounding) = (5.0, 1.5);
+    for (what, (letters, stroked)) in ["EPS", "Export Selection"].into_iter().zip(letters.into_iter().zip(boxes(&mut s))) {
+        let (least, most) = (letters.inflate(half - rounding, half - rounding), letters.inflate(half + rounding, half + rounding));
+        assert!(stroked.contains_rect(least) && most.contains_rect(stroked), "{what}: {letters:?} became {stroked:?}");
     }
 }
 
-fn warnings(r: &Value) -> Vec<String> {
-    r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
-}
-
+/// A gradient whose end stop is half transparent is written as a smooth shading of the colors it
+/// shows over white, with no image, under the default preset and under High Resolution.
 #[test]
-fn eps_covers_the_art_y_up_from_the_first_artboard_with_a_preview_and_the_document() {
-    let mut s = session(200.0, 200.0, 1);
-    s.execute("shape.rectangle", &json!({"x": 50, "y": 60, "width": 100, "height": 40})).unwrap();
-    let r = s.execute("document.export", &json!({"format": "eps"})).unwrap();
-    assert_eq!(r["format"], "eps");
-    let bytes = b64(&r);
-    // The default TIFF preview sits behind the binary header.
-    let (_, tiff) = vectorz_eps::sections(&bytes).unwrap();
-    let preview = image::load_from_memory_with_format(tiff.unwrap(), image::ImageFormat::Tiff).unwrap();
-    assert_eq!((preview.width(), preview.height()), (100, 40));
-    let ps = postscript(&bytes);
-    assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("50 100 150 140"), "60..100 down is 100..140 up");
-    assert_eq!(dsc(&ps, "LanguageLevel").as_deref(), Some("3"));
-    assert!(ps.contains("[1 0 0 -1 0 200] cm"));
-    // RGB documents are written in CMYK by default.
-    assert!(!ps.contains(" rg\n") && ps.contains(" k\n"), "{ps}");
-    // The document comes back whole, and so does a thumbnail.
-    let native = vectorz_format::load(&vectorz_eps::native(&bytes).unwrap()).unwrap();
-    assert_eq!(native.layers[0].children().unwrap().len(), 1);
-    assert!(vectorz_eps::thumbnail(&bytes).unwrap().starts_with(b"\x89PNG"));
-    // Without the preview, thumbnail and CMYK: plain PostScript in RGB.
-    let r = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false, "cmykPostScript": false, "level": 2})).unwrap();
-    let bytes = b64(&r);
-    assert!(bytes.starts_with(b"%!PS-Adobe-3.0 EPSF-3.0"));
-    let ps = postscript(&bytes);
-    assert!(ps.contains(" rg\n") && vectorz_eps::thumbnail(&bytes).is_none());
-    assert_eq!(dsc(&ps, "LanguageLevel").as_deref(), Some("2"));
-}
-
-#[test]
-fn use_artboards_writes_a_file_per_artboard_named_with_an_underscore() {
-    let mut s = session(100.0, 100.0, 2);
-    let second = s.doc().unwrap().doc.artboards[1].rect.x0;
-    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": second + 10.0, "y": 10, "width": 30, "height": 30})).unwrap();
-    let r = s.execute("document.export", &json!({"format": "eps", "useArtboards": true, "previewFormat": "none"})).unwrap();
-    let files = r["files"].as_array().unwrap();
-    let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["Untitled-1_Artboard-1.eps", "Untitled-1_Artboard-2.eps"]);
-    for f in files {
-        let bytes = b64(f);
-        let ps = postscript(&bytes);
-        assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("0 0 100 100"));
-        // Each carries the document with its own artboard.
-        let native = vectorz_format::load(&vectorz_eps::native(&bytes).unwrap()).unwrap();
-        assert_eq!(native.artboards.len(), 1);
+fn a_gradient_with_a_transparent_stop_is_written_as_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let mut s = session(400.0, 200.0, 1);
+        gradient_rect(&mut s, 50);
+        let (bytes, code, w) = flat_eps(&mut s, preset);
+        assert!(code.contains("shfill") && !code.contains("/ImageType"), "{preset}: {code}");
+        assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{preset}: {w:?}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), |_, _| false);
+        assert!(off <= 3, "{preset}: the file prints colors {off}/255 off at {at:?}");
     }
-    // A range names the artboards (useArtboards implied); one file keeps the path's name.
-    let r = s.execute("document.exportEps", &json!({"range": "2", "previewFormat": "none"})).unwrap();
-    assert!(r.get("files").is_none());
-    assert!(postscript(&b64(&r)).contains(&format!("[1 0 0 -1 {} 100] cm", -second)));
-    assert!(s.execute("document.exportEps", &json!({"artboard": 5})).is_err());
-    // Without art there is nothing to bound.
-    let mut empty = session(100.0, 100.0, 1);
-    assert!(empty.execute("document.exportEps", &json!({})).unwrap_err().to_string().contains("nothing to export"));
 }
 
+/// An opaque gradient under a half-transparent white circle is written as two smooth shadings, one
+/// outside the circle and one of the lighter colors inside it, with no image.
 #[test]
-fn transparency_is_flattened_with_the_flattener_preset() {
-    let mut s = session(200.0, 200.0, 1);
-    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 100, "height": 100})).unwrap();
+fn a_gradient_under_a_transparent_object_is_written_as_gradients() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
     s.execute("select.none", &json!({})).unwrap();
-    s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 100, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 120, "y": 50, "width": 100, "height": 100})).unwrap();
     s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
-    let opts = json!({"previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
-    let r = s.execute("document.exportEps", &opts).unwrap();
-    let w = warnings(&r);
-    assert!(w.iter().any(|w| w.contains("flattened")), "{w:?}");
-    assert!(!w.iter().any(|w| w.contains("written opaque")), "nothing transparent reaches the writer: {w:?}");
-    let ps = postscript(&b64(&r));
-    // Flat regions: red alone, the half-transparent blue over red, and over white.
-    let colours: Vec<&str> = ps.lines().filter(|l| l.ends_with(" rg")).collect();
-    assert_eq!(colours, ["0.5 0.5 1 rg", "1 0 0 rg", "0.5 0 0.5 rg"], "{ps}");
-    // The document is left as it was, and reopens with its transparency.
+    let (bytes, code, w) = flat_eps(&mut s, "medium");
+    assert!(!code.contains("/ImageType") && code.matches("shfill").count() >= 2, "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // Pixels the circle's edge crosses are drawn by both regions, each anti-aliased.
+    let edge = |x: f64, y: f64| ((x - 170.0).hypot(y - 100.0) - 50.0).abs() < 2.0;
+    let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), edge);
+    assert!(off <= 3, "the file prints colors {off}/255 off at {at:?}");
+}
+
+/// Where two gradients meet transparency the color depends on both, so that part is still an
+/// image, and the export says gradients went into images.
+#[test]
+fn overlapping_gradients_with_transparency_are_still_an_image_with_a_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
+    let top = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [top], "dx": 60, "dy": 0})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [top], "opacity": 50})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // A gradient with a drop shadow is drawn as pixels with its shadow: the warning says so too.
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 100);
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [g]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+/// A hidden gradient inside a shadowed group adds no gradient rasterization warning.
+#[test]
+fn hidden_gradients_in_a_shadowed_group_give_no_gradient_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let hidden = gradient_rect(&mut s, 100);
+    let solid = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 160})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [hidden, solid]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.hide", &json!({"ids": [hidden]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [group]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+#[test]
+fn wholly_clipped_gradients_give_no_warning_when_everything_is_rasterized() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let gradient = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [gradient], "dx": 100, "dy": 0})).unwrap();
+    let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({"ids": [gradient, solid, clip]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "opacity": 50})).unwrap();
+    let out = s.execute("document.exportEps", &json!({"previewFormat": "none", "flattener": {"balance": 0, "clipComplexRegions": false}})).unwrap();
+    let w = warnings(&out);
+    assert!(postscript(&b64(&out)).contains("/ImageType"));
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+/// A picture cropped by a clipping path, in a clip group at 80%, over a square that only the
+/// hidden part of the picture covers: the file prints the square, and its image is as large as
+/// the crop, with the default preset (a rectangle of image) and with High Resolution (an image
+/// clipped to its regions).
+#[test]
+fn flattening_cropped_art_keeps_the_art_under_its_hidden_part() {
+    use super::tests_pdfx::{Art, CROP, cropped, drawn, lost, shown_image_sizes};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let (mut s, _) = cropped("rgb", 400.0, Art::Image { see_through: false });
+        s.execute("transparency.set", &json!({"opacity": 80})).unwrap();
+        let canvas = drawn(&s.doc().unwrap().doc);
+        let opts = json!({"artboards": [0], "flattenerPreset": preset, "previewFormat": "none", "thumbnails": false});
+        let r = s.execute("document.exportEps", &opts).unwrap();
+        // What the file prints, not the document it carries.
+        let back = vectorz_eps::import_with(&b64(&r), false).unwrap().document;
+        assert_eq!(lost(&canvas, &drawn(&back)), 0, "{preset}: art went missing");
+        let sizes = shown_image_sizes(&back);
+        assert!(!sizes.is_empty() && sizes.iter().all(|(w, h)| *w <= CROP[2] + 1.0 && *h <= CROP[3] + 1.0), "{preset}: the images show {sizes:?}");
+    }
+}
+
+/// Art that only the fill of its layer paints stays under a half-opaque object of the same layer or
+/// of the layer above, and shows through it.
+#[test]
+fn a_half_opaque_object_over_art_painted_by_its_layer_keeps_that_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for layer_above in [false, true] {
+        let mut s = session(400.0, 200.0, 1);
+        unpainted_rect(&mut s, [20.0, 20.0, 60.0, 120.0]);
+        filled_rect(&mut s, [40.0, 40.0, 120.0, 60.0], "#dc1428");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut above = vectorz_doc::Node::layer(doc.alloc_id(), "Above", vectorz_doc::LayerColor::Preset(1));
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        let yellow = vectorz_color::Paint::solid(vectorz_color::Color::rgb8(255, 221, 0));
+        let mut fill = vectorz_doc::Appearance::basic(yellow, vectorz_color::Paint::None, 0.0);
+        fill.set_contents_at(1);
+        layer.appearance = fill.into();
+        let members = layer.children_mut().unwrap();
+        std::sync::Arc::make_mut(members.last_mut().unwrap()).opacity = 0.5;
+        if layer_above {
+            *above.children_mut().unwrap() = vec![members.pop().unwrap()];
+            doc.layers.push(std::sync::Arc::new(above));
+        }
+        let (bytes, _, w) = flat_eps(&mut s, "medium");
+        assert!(image_notes(&w).0, "layer above {layer_above}: {w:?}");
+        for area in [[22.0, 22.0, 38.0, 138.0], [44.0, 44.0, 76.0, 96.0]] {
+            let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(area[0], area[1], area[2], area[3]), |_, _| false);
+            assert!(off <= 6, "layer above {layer_above}: the file prints colors {off}/255 off at {at:?}");
+        }
+    }
+}
+
+/// The flattener preset of a PostScript job flattens an image with see-through pixels with the art
+/// under it, one with only clear pixels at Level 2 alone. A PDF job keeps both images.
+#[test]
+fn postscript_printing_flattens_a_see_through_image_over_art() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use vectorz_eps::Level;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    for (name, png, level, flattened) in [
+        ("fading", &fading, Some(Level::Three), true),
+        ("fading", &fading, Some(Level::Two), true),
+        ("fading", &fading, None, false),
+        ("clear", &clear, Some(Level::Three), false),
+        ("clear", &clear, Some(Level::Two), true),
+        ("clear", &clear, None, false),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        let image = image_over_yellow(&mut s, png, [20.0, 20.0, 200.0, 120.0]);
+        let doc = &s.doc().unwrap().doc;
+        let vectorz_doc::NodeKind::Image(placed) = &doc.node(vectorz_doc::NodeId(image)).unwrap().kind else { panic!("the placed image") };
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        let format = level.map_or(JobFormat::Pdf(Default::default()), JobFormat::PostScript);
+        let prepared = prepare_noting("file.print", doc, &set, &[], false, format, &mut notes).unwrap().unwrap();
+        let kept = prepared.any_node(|n| matches!(&n.kind, vectorz_doc::NodeKind::Image(im) if im.key == placed.key));
+        assert_eq!((kept, notes.images_flattened), (!flattened, flattened), "{name}, {level:?}");
+    }
+}
+
+/// `file.print` to PostScript takes the language level into account and says when an image was
+/// flattened. An image over bare paper is written over white with its own pixels.
+#[test]
+fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    let over = [20.0, 20.0, 200.0, 120.0];
+    let beside = [220.0, 20.0, 40.0, 40.0];
+    for (png, under, level, expected) in [
+        (&fading, over, 3, (true, false)),
+        (&fading, over, 2, (true, false)),
+        (&fading, beside, 3, (false, true)),
+        (&clear, over, 3, (false, false)),
+        (&clear, over, 2, (true, false)),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        image_over_yellow(&mut s, png, under);
+        let r = s.execute("file.print", &json!({"format": "postscript", "level": level})).unwrap();
+        assert_eq!(image_notes(&warnings(&r)), expected, "level {level}, {under:?}: {r}");
+    }
+}
+
+/// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through
+/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not.
+#[test]
+fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+    use vectorz_doc::{Node, NodeId, NodeKind};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tile = vectorz_format::base64_encode(&red_png(32, 32, |_| 100));
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs><rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
+    );
+    for (symbol, reported) in [(false, true), (true, false)] {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorz_format::base64_encode(svg.as_bytes())})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut shape = None;
+        doc.walk(|n| {
+            if matches!(n.appearance.fill_paint(), vectorz_color::Paint::Pattern { .. }) {
+                shape = Some(n.id);
+            }
+        });
+        let shape = doc.node_mut(shape.expect("the filled shape")).unwrap();
+        let vectorz_color::Paint::Pattern { pattern, .. } = shape.appearance.fill_paint() else { panic!("the pattern fill") };
+        shape.appearance.set_fill(vectorz_color::Paint::Pattern { pattern, xf: kurbo::Affine::scale(2.0) });
+        if symbol {
+            let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+            doc.patterns[0].art.push(std::sync::Arc::new(instance));
+        }
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", doc, &set, &[], false, JobFormat::PostScript(vectorz_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.images_flattened, reported, "symbol {symbol}");
+    }
+}
+
+/// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
+/// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
+/// Where a flattened image reaches past the shown part it keeps its fade, whose pixels are written
+/// over white with the warning. With art under all of it, none are.
+#[test]
+fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
+    use std::sync::Arc;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rect = |s: &mut Session, x: f64, y: f64, width: f64, height: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
+        id
+    };
+    // The image goes from 20 to 140 pt past the left edge of the shown part.
+    let shown_parts = [(10.0, false, true), (60.0, true, true), (160.0, true, false)];
+    for (layer, (shown, flattened, over_white)) in [false, true].into_iter().flat_map(|layer| shown_parts.map(|part| (layer, part))) {
+        let mut s = session(400.0, 200.0, 1);
+        let art = rect(&mut s, 20.0, 20.0, 200.0, 120.0);
+        let clip = rect(&mut s, 20.0, 20.0, shown, 120.0);
+        let clipped = s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let bar = rect(&mut s, 25.0, 20.0, 30.0, 19.0);
+        s.execute("select.none", &json!({})).unwrap();
+        let image = place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+        if layer {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let mut above = vectorz_doc::Node::layer(doc.alloc_id(), "Above", vectorz_doc::LayerColor::Preset(1));
+            let below = Arc::make_mut(&mut doc.layers[0]);
+            let members = below.children_mut().unwrap();
+            *above.children_mut().unwrap() = members.split_off(1);
+            let mut group = members.pop().unwrap();
+            *members = std::mem::take(Arc::make_mut(&mut group).children_mut().unwrap());
+            below.set_clips(true);
+            doc.layers.push(Arc::new(above));
+        } else {
+            s.execute("object.group", &json!({"ids": [clipped, bar, image]})).unwrap();
+        }
+        let (_, code, w) = flat_eps(&mut s, "medium");
+        assert_eq!(image_notes(&w), (flattened, over_white), "clipping layer {layer}, {shown} pt shown: {w:?}");
+        assert_eq!(code.contains("/Width 120 "), !flattened, "clipping layer {layer}, {shown} pt shown: {code}");
+    }
+}
+
+/// A canceled export stops looking for see-through images.
+#[test]
+fn a_canceled_export_stops_at_the_images() {
+    let mut s = session(400.0, 200.0, 1);
+    place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+    let token = vectorz_doc::cancel::CancelToken::new();
+    token.cancel();
     let doc = &s.doc().unwrap().doc;
-    assert_eq!(doc.layers[0].children().unwrap().len(), 2);
-    let native = vectorz_format::load(&vectorz_eps::native(&b64(&r)).unwrap()).unwrap();
-    assert!(native.layers[0].children().unwrap().iter().any(|c| c.opacity < 1.0));
-    // A saved preset by name; an unknown one is refused.
-    s.execute("flattener.presets.save", &json!({"name": "All Raster", "balance": 0})).unwrap();
-    let r = s.execute("document.exportEps", &json!({"flattenerPreset": "All Raster", "previewFormat": "none"})).unwrap();
-    assert!(postscript(&b64(&r)).contains("image"), "rasterized");
-    let e = s.execute("document.exportEps", &json!({"flattenerPreset": "Nope"})).unwrap_err().to_string();
-    assert!(e.contains("preset"), "{e}");
-}
-
-#[test]
-fn overprints_are_kept_or_discarded() {
-    let mut s = session(100.0, 100.0, 1);
-    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
-    s.execute("attributes.set", &json!({"ids": [id], "overprintFill": true})).unwrap();
-    let kept = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
-    assert!(kept.contains("true op\n"), "{kept}");
-    let dropped = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none", "overprints": "discard"})).unwrap()));
-    assert!(!dropped.contains("true op"));
-}
-
-#[test]
-fn placed_images_are_written_and_previews_are_black_and_white_on_request() {
-    let mut s = super::tests_svg::image_session();
-    let r = s.execute("document.exportEps", &json!({"previewFormat": "tiffBw", "level": 2})).unwrap();
-    let bytes = b64(&r);
-    let ps = postscript(&bytes);
-    assert!(ps.contains("/RunLengthDecode filter >> image"), "{ps}");
-    let tiff = vectorz_eps::sections(&bytes).unwrap().1.unwrap();
-    // A bilevel TIFF: one sample of one bit, white is zero.
-    assert!(tiff.starts_with(b"II*\0"));
-    assert_eq!((tiff_tag(tiff, 258), tiff_tag(tiff, 277), tiff_tag(tiff, 262)), (Some(1), Some(1), Some(0)));
-    let l3 = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
-    assert!(l3.contains("/FlateDecode filter >> image"));
-}
-
-#[test]
-fn bad_eps_options_are_refused_and_formats_list_eps() {
-    let mut s = session(100.0, 100.0, 1);
-    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
-    for p in [
-        json!({"level": 1}),
-        json!({"level": "4"}),
-        json!({"previewFormat": "pict"}),
-        json!({"overprints": "simulate"}),
-        json!({"flattener": {"balance": 400}}),
-        json!({"thumbnails": "yes"}),
-    ] {
-        let e = s.execute("document.exportEps", &p).unwrap_err().to_string();
-        assert!(e.contains("EPS"), "{p}: {e}");
-    }
-    // Export for Screens writes an EPS per artboard (a document of that artboard alone).
-    let r = s.execute("document.exportForScreens", &json!({"formats": [{"format": "eps"}]})).unwrap();
-    assert!(r["files"][0]["name"].as_str().unwrap().ends_with(".eps"), "{r}");
-    let r = s.execute("document.formats", &json!({})).unwrap();
-    let eps = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "eps").unwrap().clone();
-    // Readable too since EPS import (tests_epsimport.rs).
-    assert_eq!((eps["read"].as_bool(), eps["write"].as_bool(), eps["mime"].as_str()), (Some(true), Some(true), Some("application/postscript")));
-    for o in [
-        "level",
-        "previewFormat",
-        "transparentPreview",
-        "overprints",
-        "flattenerPreset",
-        "flattener",
-        "embedFonts",
-        "includeLinkedFiles",
-        "thumbnails",
-        "cmykPostScript",
-        "compatibleGradients",
-        "selectedOnly",
-        "useArtboards",
-    ] {
-        assert!(eps["options"].get(o).is_some(), "{o}");
-    }
-}
-
-#[test]
-fn selected_only_writes_the_selection() {
-    let mut s = session(200.0, 200.0, 1);
-    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
-    let b = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [b]})).unwrap();
-    let ps = postscript(&b64(&s.execute("document.exportEps", &json!({"selectedOnly": true, "previewFormat": "none"})).unwrap()));
-    assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("100 80 150 100"));
+    let found = vectorz_doc::cancel::scope(&token, None, || crate::cmd::flatten::OverWhite::of(doc, true));
+    assert!(matches!(found, Err(crate::EngineError::Cancelled)));
 }

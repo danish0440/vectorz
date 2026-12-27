@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::*;
+use super::{CommandSpec, Result, always, cmd};
 
 /// The app's id on GitHub and GitHub.
 pub const APP_ID: &str = "vectorz";
@@ -34,18 +34,4 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn url(u: String) -> Result<Value> {
     Ok(json!({ "url": u }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn links() {
-        let mut s = Session::new();
-        assert_eq!(s.execute("help.discord", &json!({})).unwrap()["url"], "https://github.com/danish0440/vectorz/issues");
-        assert_eq!(s.execute("help.appPage", &json!({})).unwrap()["url"], "https://github.com/danish0440/vectorz");
-        assert_eq!(s.execute("help.github", &json!({})).unwrap()["url"], "https://github.com/danish0440/vectorz");
-        assert_eq!(s.execute("help.links", &json!({})).unwrap()["website"], "https://github.com/danish0440/vectorz");
-    }
 }

@@ -14,4 +14,19 @@ for name in ("com.pintaz.vectorz.yml", "com.pintaz.vectorz.bundle.yml"):
 for key in ("runtime", "runtime-version", "sdk", "finish-args"):
     assert manifests[0][key] == manifests[1][key], f"Flatpak manifests disagree on {key}"
 print("VectorZ package identity ok")
+
+# The macOS bundle's AppleScript dictionary. scripting.sh checks it in the bundle against the system's DTD.
+import plistlib
+import xml.etree.ElementTree
+with open("packaging/macos/Info.plist.in", "rb") as source:
+    plist = plistlib.load(source)
+assert plist.get("NSAppleScriptEnabled") is True, "Info.plist.in does not turn AppleScript on"
+dictionary = plist["OSAScriptingDefinition"]
+root = xml.etree.ElementTree.parse("crates/ui-egui/src/apple_events/" + dictionary).getroot()
+assert root.tag == "dictionary" and root.find("suite/command") is not None, f"{dictionary} has no commands"
+print("VectorZ scripting dictionary ok")
 PYEOF
+
+# The AppImage entry point: POSIX sh, and its CLI and GUI dispatch against stand-in binaries.
+shellcheck -s sh packaging/linux/AppRun
+python3 packaging/linux/apprun-tests.py

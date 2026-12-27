@@ -1,61 +1,85 @@
 //! Edit → Edit Colors → Saturate: an intensity slider (−100..100 %) previewed live on the canvas;
-//! OK keeps the preview as one undo step (`edit.colors.saturate`).
+//! OK keeps the preview as one undo step (`edit.colors.saturate`). Hosted like Adjust Color Balance
+//! (`color_balance::Adjust`).
 //!
-//! Fields: `intensity` and `preview`.
+//! Fields: `intensity`. The preview check box is the host's.
 
+use craft::theme::Srgba;
+use craft::ui::patterns::form_dialogs::{DialogFields, Param};
 use serde_json::{Value, json};
-use vectorz_color::Color;
+use vectorz_color::hsb_to_rgb;
 
-use super::{DialogSpec, form};
+use super::color_balance::{Adjust, percent_row};
+use super::color_context::OwnerProfiles;
+use super::color_picker::ColorDialogs;
 use crate::VectorzApp;
-use crate::panels::c32;
-use crate::state::Dialog;
+
+pub(crate) use super::color_balance::Open;
 
 /// The dialog kind of Saturate.
 pub const KIND: &str = "saturate";
 
 const CMD: &str = "edit.colors.saturate";
 
-pub(super) const SPEC: DialogSpec = DialogSpec { heading: |_| tl!("Saturate").into(), body, confirm, preview: true, ..DialogSpec::FORM };
+const ADJUST: Adjust = Adjust { kind: KIND, cmd: CMD, label: "Saturate", slot, initial, rows, params };
 
+fn slot(dialogs: &mut ColorDialogs) -> &mut Option<Open> {
+    &mut dialogs.saturate
+}
+
+/// Opens the dialog at intensity 0.
 pub fn open(app: &mut VectorzApp) {
-    app.ui.dialog = Some(Dialog::new(KIND, json!({"intensity": 0, "preview": true})));
+    ADJUST.open(app);
 }
 
-fn params(d: &Dialog) -> Value {
-    json!({"intensity": d.f64("intensity", 0.0)})
+/// Previews the open dialog; one line of `dialogs::host::pump`.
+pub(crate) fn pump(app: &mut VectorzApp, _ctx: &egui::Context) {
+    ADJUST.pump(app);
 }
 
-fn body(app: &mut VectorzApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
-    // The rail runs from grey to a fully saturated colour.
-    form::slider(ui, d, "intensity", tl!("Intensity:"), -100.0..=100.0, "%", &|x| c32(&Color::from_hsb(12.0, x, 0.85)));
-    let p = params(d);
-    form::preview(app, ui, d, "Saturate", CMD, p);
-    false
+fn initial() -> DialogFields {
+    DialogFields::from_pairs([("intensity", 0.0)])
 }
 
-fn confirm(app: &mut VectorzApp, d: &Dialog) -> Result<Value, String> {
-    form::commit_preview(app, CMD, params(d))
+fn params(fields: &DialogFields) -> Value {
+    json!({"intensity": fields.number("intensity").unwrap_or(0.0)})
+}
+
+fn intensity_rail(x: f32) -> Srgba {
+    let [r, g, b] = hsb_to_rgb([12.0, x, 0.85]);
+    Srgba::rgb(r, g, b)
+}
+
+/// The Intensity row, whose rail is the same sRGB colors in every drawing.
+fn rows(_: &OwnerProfiles) -> Vec<Param> {
+    vec![
+        Param::custom("intensity", tl!("Intensity"), |ui, fields, _cx| {
+            // The rail runs from grey to a fully saturated colour.
+            percent_row(ui, fields, "intensity", tl!("Intensity"), intensity_rail);
+            ui.response()
+        })
+        // The slider row draws its own caption.
+        .hide_caption(),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorz_engine::Session;
 
     #[test]
-    fn commits_without_a_drawn_frame_as_one_step() {
-        let mut app = VectorzApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-        app.run("paint.setFill", json!({"color": "#cc6666"})).unwrap();
-        let undo = app.session.doc().unwrap().history.undo.len();
-        app.run("ui.saturateDialog", json!({})).unwrap();
-        app.ui.dialog.as_mut().unwrap().fields.insert("intensity".into(), json!(-100));
-        super::super::confirm(&mut app).unwrap();
-        let st = app.session.doc().unwrap();
-        assert_eq!(st.history.undo.len(), undo + 1);
-        let c = st.doc.node(vectorz_doc::NodeId(id)).unwrap().appearance.fill_paint().color().unwrap();
-        assert!(c.to_hsb()[1] < 1e-3, "fully desaturated");
+    fn intensity_rail_keeps_its_srgb_colors_in_wide_working_spaces() {
+        use vectorz_color::cms;
+
+        let in_space = |profile: &str| {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                (0..=4).map(|k| intensity_rail(k as f32 / 4.0)).collect::<Vec<_>>()
+            })
+        };
+        let srgb = in_space(cms::SRGB);
+        assert_eq!(egui::Color32::from(srgb[4]), egui::Color32::from_rgb(217, 43, 0));
+        assert_eq!(in_space(cms::PROPHOTO_RGB), srgb);
+        assert_eq!(in_space(cms::DISPLAY_P3), srgb);
     }
 }

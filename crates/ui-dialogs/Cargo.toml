@@ -1,0 +1,25 @@
+[package]
+name = "vectorz-ui-dialogs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Dialogs of VectorZ's egui frontend that reach the app through a trait, so they build apart from vectorz-ui-egui"
+
+[lints]
+workspace = true
+
+[dependencies]
+craft = { workspace = true, features = ["ui", "automation", "color-ui", "draw"] }
+craft-geom = { workspace = true }
+vectorz-brush = { workspace = true }
+vectorz-color = { workspace = true }
+vectorz-doc = { workspace = true }
+vectorz-effects = { workspace = true }
+vectorz-engine = { workspace = true }
+vectorz-plugins = { workspace = true }
+vectorz-render = { workspace = true }
+vectorz-tools = { workspace = true }
+egui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

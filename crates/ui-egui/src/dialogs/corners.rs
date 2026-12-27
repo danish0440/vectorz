@@ -1,30 +1,32 @@
 //! Corners: double-clicking a Live Corners widget (or `ui.corners`) sets the corner kind and
-//! radius of a path's corners: those whose widgets show (the Direct-Selected ones, else every
-//! corner). OK runs `object.setLiveShape` for them, one undo step.
+//! radius of a path's corners: the picked ones (the Direct-Selected ones, else every corner), or
+//! the double-clicked widget's corner alone when Direct Selection did not pick it. OK runs
+//! `object.setLiveShape` for them, one undo step.
 //!
 //! Fields: `id`, `corners` (anchor indices of the path with its corners uncut: a rectangle's 0–3
-//! from the top-left clockwise), `kind` ("round", "invertedRound" or "chamfer") and `radius`
-//! (pt). While the corners differ in kind or radius, that field is absent and OK leaves it as it
-//! is.
+//! from the top-left clockwise), `kind` ("round", "invertedRound" or "chamfer"), `radii`
+//! ("relative" or "absolute") and `radius` (pt, or percent while relative). While the corners
+//! differ in kind or radius, that field is mixed and OK leaves it as it is.
 
 use std::collections::BTreeSet;
 
+use craft::ui::contract::Bind;
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft_geom::shapes::CornerKind;
 use serde_json::{Value, json};
 use vectorz_engine::doc::{LiveCorners, NodeId};
-use vectorz_geom::shapes::CornerKind;
 
-use super::swatch_options::{grid, label};
-use super::{DialogSpec, form, run_and_close};
-use crate::state::Dialog;
-use crate::{VectorzApp, widgets};
+use super::host::open_held;
+use crate::VectorzApp;
+use crate::canvas::general_lengths;
 
 /// The dialog kind of Corners (the corner widgets' double-click).
 pub const KIND: &str = vectorz_tools::corners::DIALOG;
 
-pub(super) const SPEC: DialogSpec = DialogSpec { heading: |_| tl!("Corners").into(), body, confirm, min_width: 280.0, ..DialogSpec::FORM };
-
-/// Open Corners for `{id?, corners?}`: the path `id` (default: the selected one) and its
-/// `corners` (default: the selected corners), filled in with their kind and radius.
+/// Open Corners for `{id?, corners?, recoverRoundedCorners?}`: the path `id` (default: the
+/// selected one) and its `corners` (default: the selected corners), filled in with their kind
+/// and radius. Recovery includes recognizable circular corners on expanded paths.
 pub fn open(app: &mut VectorzApp, p: &Value) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     let id = match p.get("id") {
@@ -34,7 +36,8 @@ pub fn open(app: &mut VectorzApp, p: &Value) -> Result<Value, String> {
             _ => return Err("select one path, or give its `id`".into()),
         },
     };
-    let Some(live) = st.doc.node(id).and_then(LiveCorners::of) else {
+    let recover = p["recoverRoundedCorners"] == true;
+    let Some(live) = st.doc.node(id).and_then(|node| if recover { LiveCorners::for_widgets(node) } else { LiveCorners::of(node) }) else {
         return Err("Corners edits the corners of a path".into());
     };
     let corners: BTreeSet<usize> = match p.get("corners") {
@@ -49,35 +52,53 @@ pub fn open(app: &mut VectorzApp, p: &Value) -> Result<Value, String> {
         return Err("give corners of the path: anchors where its sides meet at an angle".into());
     }
     let (radius, kind) = live.style(&corners);
-    let mut fields = json!({"id": id.0, "corners": corners});
-    if let Some(k) = kind {
-        fields["kind"] = json!(k);
+    let relative = st.doc.node(id).and_then(|n| n.live_shape()).map(|l| l.radii_relative()).unwrap_or(false);
+    // A relative radius is the first corner's fraction, as a percentage.
+    let radius = radius.and_then(|r| if relative { corners.iter().find_map(|k| live.corner(*k).map(|_| live.radius(*k) * 100.0)) } else { Some(r) });
+    let mut fields = DialogFields::new();
+    fields.set("id", FieldValue::Json(json!(id.0)));
+    fields.set("corners", FieldValue::Json(json!(corners)));
+    if recover {
+        fields.set("recoverRoundedCorners", FieldValue::Json(json!(true)));
     }
-    if let Some(r) = radius {
-        fields["radius"] = json!(r);
+    fields.set("radii", FieldValue::Text(if relative { "relative" } else { "absolute" }.into()));
+    match kind {
+        Some(k) => fields.set("kind", FieldValue::Text(kind_id(k))),
+        None => fields.set_mixed("kind"),
     }
-    app.ui.dialog = Some(Dialog::new(KIND, fields));
+    match radius {
+        Some(r) => fields.set("radius", FieldValue::Number(r)),
+        None => fields.set_mixed("radius"),
+    }
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    let lengths = general_lengths(app);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
+        dialog(fields.text("radii") == Some("relative"), lengths).values(Bind::bound(fields))
+    });
+    open_held(app, dialog, ok).ok_or("no window")?;
     Ok(Value::Null)
 }
 
-fn body(app: &mut VectorzApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
-    let unit = app.session.general_unit();
-    let current = d.fields.get("kind").and_then(|k| serde_json::from_value::<CornerKind>(k.clone()).ok());
-    grid(ui, |ui| {
-        label(ui, tl!("Corner:"));
-        ui.vertical(|ui| {
-            for k in CornerKind::ALL {
-                if widgets::radio(ui, kind_label(k), Some(k) == current, true) {
-                    d.fields.insert("kind".into(), json!(k));
-                }
-            }
-        });
-        ui.end_row();
-        label(ui, tl!("Radius:"));
-        form::length(ui, d, "radius", unit, 120.0);
-        ui.end_row();
-    });
-    false
+/// The id a corner kind has in the fields and in `object.setLiveShape`.
+fn kind_id(k: CornerKind) -> String {
+    json!(k).as_str().map(str::to_owned).unwrap_or_default()
+}
+
+/// The dialog over its rows; the radius row is a percentage while the radii are relative, a length otherwise.
+fn dialog<'a>(relative: bool, lengths: LengthUnits) -> ParamDialog<'a> {
+    let kinds = CornerKind::ALL.iter().map(|k| (kind_id(*k), kind_label(*k).into())).collect();
+    let radius = if relative {
+        Param::new("radius", tl!("Radius:"), ParamKind::number(Some(0.0), Some(100.0), 0.0, 1.0, 1)).unit(UnitKind::Percent)
+    } else {
+        Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths).bounds(Some(0.0), None)
+    };
+    let radii = vec![("relative".to_owned(), tl!("Relative").into()), ("absolute".to_owned(), tl!("Absolute").into())];
+    let params = vec![
+        Param::new("kind", tl!("Corner:"), ParamKind::radio(kinds, None)),
+        Param::new("radii", "", ParamKind::radio(radii, None)).options_in_row(),
+        radius,
+    ];
+    ParamDialog::new(KIND, tl!("Corners"), params)
 }
 
 /// A corner kind's name, in the UI language.
@@ -89,44 +110,84 @@ pub(crate) fn kind_label(k: CornerKind) -> &'static str {
     }
 }
 
-fn confirm(app: &mut VectorzApp, d: &Dialog) -> Result<Value, String> {
-    let mut p = json!({"id": d.fields.get("id"), "corners": d.fields.get("corners")});
-    if let Some(k) = d.fields.get("kind") {
-        p["kind"] = k.clone();
+/// A key a row without a control keeps (`id`, `corners`), as JSON.
+fn json_field(fields: &DialogFields, key: &str) -> Value {
+    match fields.get(key) {
+        Some(FieldValue::Json(v)) => v.clone(),
+        Some(FieldValue::Grid(g)) => json!(g),
+        _ => Value::Null,
     }
-    if d.fields.contains_key("radius") {
-        p["radius"] = json!(d.f64("radius", 0.0));
+}
+
+/// OK: sets the corners' kind and radius; a mixed field is absent from the answer and stays as it is.
+fn ok(app: &mut VectorzApp, result: &ParamResult) -> Result<(), String> {
+    let f = &result.fields;
+    let relative = f.text("radii") == Some("relative");
+    let mut p = json!({"id": json_field(f, "id"), "corners": json_field(f, "corners"), "relativeRadii": relative});
+    let recover = json_field(f, "recoverRoundedCorners") == true;
+    if recover {
+        p["recoverRoundedCorners"] = json!(true);
     }
-    run_and_close(app, "object.setLiveShape", p)
+    if let Some(k) = f.text("kind") {
+        p["kind"] = json!(k);
+    }
+    let Some(r) = f.number("radius") else {
+        return app.run("object.setLiveShape", p).map(|_| ());
+    };
+    if !relative {
+        p["radius"] = json!(r);
+        return app.run("object.setLiveShape", p).map(|_| ());
+    }
+    // Relative: the percentage is of each corner's own maximum, so corners with different
+    // maximums (a star's points and its inner corners) get different lengths. Corners of the
+    // same length share one `object.setLiveShape`; several run as one undo step.
+    let id = NodeId(json_field(f, "id").as_u64().unwrap_or(0));
+    let st = app.session.active().ok_or("no document")?;
+    let mut lengths: Vec<(f64, Vec<usize>)> = vec![];
+    if let Some(lc) = st.doc.node(id).and_then(|node| if recover { LiveCorners::for_widgets(node) } else { LiveCorners::of(node) }) {
+        let corners: BTreeSet<usize> = serde_json::from_value(json_field(f, "corners")).unwrap_or_default();
+        for k in corners {
+            let len = (r / 100.0).clamp(0.0, 1.0) * lc.corner(k).map(|c| c.max_radius()).unwrap_or(0.0);
+            match lengths.iter_mut().find(|(l, _)| (*l - len).abs() < 1e-9) {
+                Some((_, ks)) => ks.push(k),
+                None => lengths.push((len, vec![k])),
+            }
+        }
+    }
+    match &lengths[..] {
+        [] => {
+            p["radius"] = json!(r);
+            app.run("object.setLiveShape", p).map(|_| ())
+        }
+        [(len, _)] => {
+            p["radius"] = json!(len);
+            app.run("object.setLiveShape", p).map(|_| ())
+        }
+        _ => {
+            let commands: Vec<Value> = lengths
+                .iter()
+                .map(|(len, ks)| {
+                    let mut step = p.clone();
+                    step["corners"] = json!(ks);
+                    step["radius"] = json!(len);
+                    json!({"command": "object.setLiveShape", "params": step})
+                })
+                .collect();
+            app.run("command.batch", json!({"label": "Live Shape", "commands": commands})).map(|_| ())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft::ui::dialog::{DialogHost, dialog_id};
     use vectorz_engine::Session;
     use vectorz_engine::doc::{LiveShape, NodeKind};
     use vectorz_tools::corners::CornerWidgets;
     use vectorz_tools::{PointerEvent, PointerKind};
 
-    /// A selected 100 pt live square at (100, 100).
-    fn app() -> (VectorzApp, u64) {
-        let mut app = VectorzApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-        (app, id)
-    }
-
-    fn live(app: &VectorzApp, id: u64) -> LiveShape {
-        let Some(NodeKind::Path { live: Some(l), .. }) = app.session.active().unwrap().doc.node(NodeId(id)).map(|n| n.kind.clone()) else {
-            panic!("not live")
-        };
-        *l
-    }
-
-    fn corners(app: &VectorzApp, id: u64) -> ([f64; 4], [CornerKind; 4]) {
-        let LiveShape::Rectangle { radii, kinds, .. } = live(app, id) else { panic!("not a rectangle") };
-        (radii, kinds)
-    }
+    include!("../tests/support/dialogs/corners/tests.rs");
 
     /// The radius the Properties panel's Corner Radius field shows.
     fn panel_radius(app: &VectorzApp, id: u64) -> Option<f64> {
@@ -134,23 +195,9 @@ mod tests {
         crate::panels::corner_radius(app, &n)
     }
 
-    fn shown(app: &mut VectorzApp) -> Vec<String> {
-        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
-            match s {
-                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        // A new window lays itself out in its first frame and paints in the next.
-        ctx.run_ui(Default::default(), |ui| super::super::show(app, ui.ctx())).textures_delta.clear();
-        let mut out = ctx.run_ui(Default::default(), |ui| super::super::show(app, ui.ctx()));
-        out.textures_delta.clear();
-        let mut v = vec![];
-        out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-        v
+    /// The open dialog's fields; panics when Corners is closed.
+    fn fields(app: &VectorzApp) -> DialogFields {
+        with(app, |h| h.get_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.fields().clone())).expect("Corners is open")
     }
 
     /// Explicit UI-command parameters cannot silently fall back to the selection or drop corners.
@@ -166,37 +213,30 @@ mod tests {
             json!({"id": id, "corners": "bad"}),
         ] {
             assert!(app.run("ui.corners", params.clone()).is_err(), "accepted {params}");
-            assert!(app.ui.dialog.is_none(), "opened a partial edit for {params}");
+            assert!(!is_open(&app), "opened a partial edit for {params}");
         }
         app.run("ui.corners", json!({"id": id, "corners": [0, 2]})).unwrap();
-        assert_eq!(app.ui.dialog.as_ref().unwrap().fields["corners"], json!([0, 2]));
+        assert_eq!(json_field(&fields(&app), "corners"), json!([0, 2]));
     }
 
     #[test]
     fn double_clicking_a_direct_selected_corner_edits_it_alone() {
         let (mut app, id) = app();
-        // Direct Selection picks the bottom-right anchor: only its widget shows.
+        // Direct Selection picks the bottom-right anchor: its widget alone is picked.
         app.run("select.anchors", json!({"id": id, "anchors": [[0, 2]], "mode": "set"})).unwrap();
         app.select_tool("directSelection");
         let view = app.view_info();
         let st = app.session.active().unwrap();
-        let at: Vec<_> = CornerWidgets::of(&st.doc, &st.selection, view.zoom, true).unwrap().visible().collect();
+        let at: Vec<_> = CornerWidgets::of(&st.doc, &st.selection, view.zoom, true).unwrap().visible_on().filter(|w| w.2).map(|w| w.1).collect();
         assert_eq!(at.len(), 1);
         crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::DoubleClick, at[0].x, at[0].y), view);
-        let d = app.ui.dialog.clone().expect("Corners opened");
-        assert_eq!(
-            (d.kind.as_str(), d.fields.get("corners"), d.fields.get("kind"), d.f64("radius", -1.0)),
-            (KIND, Some(&json!([2])), Some(&json!("round")), 0.0)
-        );
-        let texts = shown(&mut app);
-        for s in ["Corners", "Corner:", "Round", "Inverted Round", "Chamfer", "Radius:"] {
-            assert!(texts.iter().any(|t| t == s), "{s} in {texts:?}");
-        }
-        let d = app.ui.dialog.as_mut().unwrap();
-        d.fields.insert("kind".into(), json!("chamfer"));
-        d.fields.insert("radius".into(), json!(12));
-        super::super::confirm(&mut app).unwrap();
-        assert!(app.ui.dialog.is_none());
+        assert!(is_open(&app), "Corners opened");
+        let f = fields(&app);
+        assert_eq!((json_field(&f, "corners"), f.text("kind"), f.number("radius")), (json!([2]), Some("round"), Some(0.0)));
+        set(&app, "kind", json!("chamfer"));
+        set(&app, "radius", json!(12));
+        confirm(&mut app);
+        assert!(!is_open(&app));
         assert_eq!(corners(&app, id), ([0.0, 0.0, 12.0, 0.0], [CornerKind::Round, CornerKind::Round, CornerKind::Chamfer, CornerKind::Round]));
         // The panels' radius field shows the selected corner's radius, blank for the whole
         // shape (its corners differ).
@@ -210,16 +250,16 @@ mod tests {
         let (mut app, id) = app();
         app.run("object.setLiveShape", json!({"corners": [0], "radius": 5, "kind": "invertedRound"})).unwrap();
         app.run("ui.corners", json!({})).unwrap();
-        let d = app.ui.dialog.clone().unwrap();
-        assert_eq!(d.fields.get("corners"), Some(&json!([0, 1, 2, 3])));
-        assert!(d.fields.get("kind").is_none() && d.fields.get("radius").is_none(), "mixed: {d:?}");
+        let f = fields(&app);
+        assert_eq!(json_field(&f, "corners"), json!([0, 1, 2, 3]));
+        assert!(f.is_mixed("kind") && f.is_mixed("radius"), "mixed: {f:?}");
         let before = corners(&app, id);
-        super::super::confirm(&mut app).unwrap();
+        confirm(&mut app);
         assert_eq!(corners(&app, id), before);
         // A radius for all four keeps their kinds.
         app.run("ui.corners", json!({"id": id})).unwrap();
-        app.ui.dialog.as_mut().unwrap().fields.insert("radius".into(), json!("3 pt"));
-        super::super::confirm(&mut app).unwrap();
+        set(&app, "radius", json!(3));
+        confirm(&mut app);
         assert_eq!(corners(&app, id), ([3.0; 4], before.1));
         // Only paths, and only real corners.
         assert!(app.run("ui.corners", json!({"id": 9999})).is_err());
@@ -234,12 +274,12 @@ mod tests {
         let (mut app, _) = app();
         let id = app.run("shape.star", json!({"cx": 200, "cy": 200, "radius1": 60, "radius2": 30})).unwrap()["id"].as_u64().unwrap();
         app.run("ui.corners", json!({})).unwrap();
-        let d = app.ui.dialog.as_mut().unwrap();
-        assert_eq!((d.fields.get("corners"), d.f64("radius", -1.0)), (Some(&json!((0..10).collect::<Vec<_>>())), 0.0));
-        d.fields.insert("radius".into(), json!(5));
-        super::super::confirm(&mut app).unwrap();
+        let f = fields(&app);
+        assert_eq!((json_field(&f, "corners"), f.number("radius")), (json!((0..10).collect::<Vec<_>>()), Some(0.0)));
+        set(&app, "radius", json!(5));
+        confirm(&mut app);
         let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap().clone();
-        assert!(matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Path { .. })));
+        assert!(matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(&**l, LiveShape::Star { radii, .. } if !radii.is_empty())));
         assert_eq!(crate::panels::corner_radius(&app, &n), Some(5.0));
     }
 }
