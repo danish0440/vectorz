@@ -1,3 +1,226 @@
+apps/vectorz-cli/src/main.rs: saved agent folders (Documents/ArtCraft/Agents/VectorZ when none is set); the
+apps/vectorz/Cargo.toml: # The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
+apps/vectorz/src/app.rs: // An ArtCraft sign-in nobody confirmed is ended on the server, which takes a request or two.
+apps/vectorz/src/host_services.rs: /// Preferences › ArtCraft Account: the account service and the sign-in the Craft apps on this computer share. Makes no
+apps/vectorz/src/host_services.rs: /// Where the pictures made at ArtCraft go: the ArtCraft folder in the system's `pictures` folder, or without one a folder
+apps/vectorz/src/host_services.rs: /// Windows: PhotoZ's installer puts it in `ArtCraft\PhotoZ` under a folder of
+apps/vectorz/src/host_services.rs: /// registers, then `ArtCraft\PhotoZ` in the per-user and per-machine program folders, then
+apps/vectorz/src/host_services.rs: /// spaces or quotes, like `C:\Program Files\ArtCraft\PhotoZ\photocraft.exe`.
+apps/vectorz/src/host_services.rs: Some(std::path::PathBuf::from(r"C:\Program Files\ArtCraft\PhotoZ\photocraft.exe"))
+apps/vectorz/src/host_services.rs: assert_eq!(own.pictures, std::path::Path::new("/home/me/Pictures/ArtCraft"));
+apps/vectorz/src/host_services.rs: log::warn!("no ArtCraft account page: {error}");
+apps/vectorz/src/host_services.rs: registered_path(&wide(r"C:\Program Files\ArtCraft\PhotoZ\photocraft.exe")),
+apps/vectorz/src/launch_profile.rs: //! nightly launches self-isolate into [`craft_nightly::canonical_profile_root`], while ArtCraft
+crates/engine/src/cmd/buildcmds.rs: "{id?: image or Image Trace group (default: selection; one that is hidden, locked or on a locked artboard is refused), preset?: name (imageTrace.presets), saved
 crates/engine/src/cmd/help.rs: //! Help → community and project links (the ArtCraft Discord, website, this app's page and its
-crates/ui-egui/src/dialogs/about.rs: // PINTAZ-ABOUT: required credit (Apache-2.0 change notice; ArtCraft brand licence)
-crates/ui-egui/src/dialogs/about.rs: ui.label("Based on VectorCraft by Storytold (ArtCraft), Apache-2.0. Changes by PINTAZ TECHNOLOGIES.");
+crates/mcp/Cargo.toml: # `automation-agents` and `control-agents`: plain `mcp` finds the open window through the ArtCraft
+crates/mcp/src/agents.rs: /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorZ`).
+crates/ui-egui-tests-canvas/src/artcraft_account/desktop/tests.rs: //! Preferences › ArtCraft Account, over a stand-in for the account service and one for the shared sign-in. Nothing here
+crates/ui-egui-tests-canvas/src/chrome/tests.rs: /// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
+crates/ui-egui-tests-canvas/src/chrome/tests.rs: /// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
+crates/ui-egui-tests-panels/src/panels/actions/tests_edits.rs: // The app has no ArtCraft account page, so its Window menu leaves Generate Image out.
+crates/ui-egui/Cargo.toml: # Pictures made at ArtCraft, with their records on this computer (`src/artcraft_generate/desktop.rs`).
+crates/ui-egui/Cargo.toml: # The ArtCraft account service and the Craft apps' shared sign-in (`src/artcraft_account/desktop.rs`).
+crates/ui-egui/src/agents.rs: //! folders: those set in Preferences › AI Integrations, or `Documents/ArtCraft/Agents/VectorZ`
+crates/ui-egui/src/agents.rs: /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorZ`).
+crates/ui-egui/src/ai_enlarge.rs: // A trace that waits or runs asks this too, also after ArtCraft was turned off.
+crates/ui-egui/src/ai_enlarge.rs: //! credits, and it is there for a person signed in to ArtCraft ([`crate::artcraft_account`]). A trace never waits for a
+crates/ui-egui/src/ai_enlarge.rs: /// Whether somebody is signed in to ArtCraft. On the web nobody ever is.
+crates/ui-egui/src/ai_enlarge.rs: /// Whether the window offers AI Enlarge: the host has the model, and ArtCraft is on in this app.
+crates/ui-egui/src/ai_enlarge/tests.rs: // Use ArtCraft in This App, turned off, takes it away.
+crates/ui-egui/src/ai_enlarge/tests.rs: /// Use ArtCraft in This App, turned off, also counts for a trace that was started before and has not come to its
+crates/ui-egui/src/app.rs: /// being made with ArtCraft. While files are being written in the background the window stays, and
+crates/ui-egui/src/artcraft_account.rs: //! The ArtCraft account in the window: Preferences › ArtCraft Account signs in through the browser, shows the credit
+crates/ui-egui/src/artcraft_account.rs: //! The page starts with the one setting, Use ArtCraft in This App ([`UiState::artcraft`](crate::state::UiState)), which
+crates/ui-egui/src/artcraft_account.rs: //! Window › ArtCraft Library shows the pictures of the signed-in account and places one in the document.
+crates/ui-egui/src/artcraft_account.rs: //! balance and signs out. Buying credits, plans and everything else happen on ArtCraft's website, which the page links
+crates/ui-egui/src/artcraft_account.rs: //! for a sign-in saved by this or another Craft app. Startup resumes paid pictures even with ArtCraft off. AI Enlarge in
+crates/ui-egui/src/artcraft_account.rs: //! out, opens ArtCraft's website, changes the setting or opens the library, and a press that automation injected does
+crates/ui-egui/src/artcraft_account.rs: /// Use ArtCraft in This App.
+crates/ui-egui/src/artcraft_account.rs: /// Whether the ArtCraft Library panel can show pictures here: the host keeps a sign-in, and the person has ArtCraft on.
+crates/ui-egui/src/artcraft_account.rs: /// Whether this app uses ArtCraft for the person: not on the web.
+crates/ui-egui/src/artcraft_account.rs: const USE_ARTCRAFT: &str = tl_later!("Use ArtCraft in This App");
+crates/ui-egui/src/artcraft_account.rs: pub const PAGE: &str = "ArtCraft Account";
+crates/ui-egui/src/artcraft_account/desktop.rs: "A picture is still being made. If ArtCraft has the request, the picture will finish, and you can get it after you sign in to this account again. A request that
+crates/ui-egui/src/artcraft_account/desktop.rs: "Signed out of ArtCraft. Descriptions of pictures that are not done, or that could not be removed, stay on this computer."
+crates/ui-egui/src/artcraft_account/desktop.rs: "This app does not use ArtCraft now. Turn it on to sign in and see your credits. A sign-in saved on this computer stays until you sign out."
+crates/ui-egui/src/artcraft_account/desktop.rs: (None, true) => app.status(tl!("Couldn't sign out: ArtCraft could not be reached.")),
+crates/ui-egui/src/artcraft_account/desktop.rs: // Turned off while it was being saved: the page reads it when ArtCraft is on again.
+crates/ui-egui/src/artcraft_account/desktop.rs: //! The desktop's ArtCraft account: the Preferences page over the shared screens ([`craft::artcraft_ui`]) and the account
+crates/ui-egui/src/artcraft_account/desktop.rs: /// A job of the ArtCraft Library panel has its answer.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// A place that shows the account: the Preferences page, the Generate Image panel or the ArtCraft Library panel.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// A session that ArtCraft still accepts, and what the dialog says of it.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Nothing here can tell whether ArtCraft still accepts a session, or end it.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Opens `page` of ArtCraft's website.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Preferences, or when ArtCraft was turned off meanwhile, the status bar says it.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Sessions ArtCraft still accepts, with what the dialog says of each, for the job that ends them.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Signs out: on ArtCraft and here, or with `here_only` on this computer alone. Signs out the sign-in of an earlier try,
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The ArtCraft Library panel.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The ArtCraft account on the shared list.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The ArtCraft account on the shared list. Reads no session, so the password storage asks for nothing. An error when
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The host, while the person has ArtCraft on.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The sign-in this computer holds, for a picture that is finished while the app does not use ArtCraft. Asks the service
+crates/ui-egui/src/artcraft_account/desktop.rs: /// The sign-out did not finish; whether that is because ArtCraft could not be told.
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Turns ArtCraft on or off in this app, at once. Off gives up what is under way and forgets what was read; the sign-in
+crates/ui-egui/src/artcraft_account/desktop.rs: /// Whether this app uses ArtCraft for the person: it has a sign-in, and Use ArtCraft in This App is on.
+crates/ui-egui/src/artcraft_account/desktop.rs: None => app.status(tl!("Signed out of ArtCraft.")),
+crates/ui-egui/src/artcraft_account/desktop.rs: Text::new(tl!("Checking your ArtCraft sign-in…")).shade(Shade::Muted).show(ui);
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("An ArtCraft sign-in could not be ended. Open the ArtCraft Account page in Preferences to try again."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("ArtCraft is still ending an earlier sign-in. Try again in a moment."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("ArtCraft is still signing out. Try again in a moment."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("ArtCraft's last answer was lost. If it signed this app in, that sign-in ends by itself."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("Still checking your earlier ArtCraft sign-in. Try again in a moment."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("This computer could not save your ArtCraft sign-in, so you are not signed in."));
+crates/ui-egui/src/artcraft_account/desktop.rs: app.status(tl!("Your ArtCraft sign-in is being saved."));
+crates/ui-egui/src/artcraft_account/desktop.rs: const PAGE_NAME: &str = "ArtCraft Desktop";
+crates/ui-egui/src/artcraft_account/desktop.rs: if done { app.status(tl!("ArtCraft ended the sign-in.")) } else { maybe_open(app) }
+crates/ui-egui/src/artcraft_account/desktop.rs: let mut question = StandardPrompt::custom(tl!("Use another ArtCraft account?"));
+crates/ui-egui/src/artcraft_account/desktop/library.rs: //! Window › ArtCraft Library: the pictures and folders of the signed-in person's own ArtCraft account, and placing one of
+crates/ui-egui/src/artcraft_account/desktop/library.rs: //! password storage and turning ArtCraft off give up every request and forget the lists. Nothing is asked before the
+crates/ui-egui/src/artcraft_account/desktop/library.rs: /// Once a frame, also in a window without an ArtCraft account: keeps whether this pass has injected input.
+crates/ui-egui/src/artcraft_account/desktop/library.rs: /// The panel while ArtCraft is off in this app, or the host keeps no sign-in.
+crates/ui-egui/src/artcraft_account/desktop/library.rs: app.status("The picture from your ArtCraft library was not placed.");
+crates/ui-egui/src/artcraft_account/desktop/library.rs: let shown = Panel::new(tl!("ArtCraft Library")).show(ui, |ui, _| {
+crates/ui-egui/src/artcraft_account/desktop/library.rs: let text = tl!("This app does not use ArtCraft now. Turn it on in Preferences to see the pictures in your ArtCraft account.");
+crates/ui-egui/src/artcraft_account/desktop/library.rs: let text = tl!("This window cannot use your ArtCraft account. Your pictures are on ArtCraft's website.");
+crates/ui-egui/src/artcraft_account/desktop/library.rs: notice(ui, tl!("Checking your ArtCraft sign-in…"), None)
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: // Nothing is read while ArtCraft is off, so the reading comes when the store shows its account again.
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: //! Preferences › ArtCraft Account, over a stand-in for the account service and one for the shared sign-in. Nothing here
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: /// The person can turn ArtCraft off while the sign-in they confirmed is being saved.
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: assert!(rig.app.ui.status.contains("could not save your ArtCraft sign-in"), "{}", rig.app.ui.status);
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: assert!(rig.says("You were signed out of ArtCraft."));
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: const LINK: &str = "https://app.getartcraft.com/login/desktop#approval_token=needle-approval-0123456789abcdefghijklmnopq";
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: for (reply, says) in [(broken(), "ArtCraft is not responding right now."), (status(429, json!({})), "Too many sign-in attempts")] {
+crates/ui-egui/src/artcraft_account/desktop/tests.rs: rig.see("ArtCraft could not be reached.");
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: // Also in a window that keeps no ArtCraft sign-in.
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: //! Window › ArtCraft Library, over the stand-in service.
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: [(broken(), "Your pictures could not be loaded."), (status(429, json!({"success": false})), "ArtCraft is busy."), (None, "You are offline.")]
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: assert!(rig.says("Sign in to see the pictures in your ArtCraft account."), "{path}");
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: assert!(rig.says("This app does not use ArtCraft now."));
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: for private in ["Lake", "needle", "mira", "user_1", "127.0.0.1", "getartcraft"] {
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: let icon = named(&rig.settle()).into_iter().find(|(label, _)| label == "ArtCraft Library").expect("the icon").1;
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: let icon = |rig: &mut Rig| named(&rig.settle()).into_iter().rfind(|(label, _)| label == "ArtCraft Library").expect("the icon").1;
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: let line = "For pictures in your ArtCraft account, open ArtCraft Library.";
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: let words = rig.agent_clicks_at("ArtCraft Library");
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: rig.agent_clicks_at("ArtCraft Library");
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: rig.click("ArtCraft Library");
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: rig.see("ArtCraft is busy.");
+crates/ui-egui/src/artcraft_account/desktop/tests/library.rs: rig.see("Sign in to see the pictures in your ArtCraft account.");
+crates/ui-egui/src/artcraft_generate.rs: //! The panel uses the account of Preferences › ArtCraft Account ([`crate::artcraft_account`]) and goes with its setting.
+crates/ui-egui/src/artcraft_generate.rs: //! Window › Generate Image: makes a picture from a description with ArtCraft credits and places it in the drawing.
+crates/ui-egui/src/artcraft_generate.rs: /// ArtCraft.
+crates/ui-egui/src/artcraft_generate/convert.rs: /// Whether the error means that ArtCraft could not be reached.
+crates/ui-egui/src/artcraft_generate/desktop.rs: (Again::Private, ErrorKind::RateLimited) => app.status(tl!("ArtCraft is busy. The app tries again to make the picture private.")),
+crates/ui-egui/src/artcraft_generate/desktop.rs: // ArtCraft can ask for a long pause, so the last try can come after the picture was saved.
+crates/ui-egui/src/artcraft_generate/desktop.rs: // The account was opened without the rows that could not be read then. Without ArtCraft, [`resume`] reads the list of
+crates/ui-egui/src/artcraft_generate/desktop.rs: // The records can also have been opened since, by the reading of an app that uses ArtCraft again.
+crates/ui-egui/src/artcraft_generate/desktop.rs: // Until a reading tells who is signed in, as after ArtCraft was turned off, the pictures of the account go on.
+crates/ui-egui/src/artcraft_generate/desktop.rs: // Without ArtCraft there is no panel to look at.
+crates/ui-egui/src/artcraft_generate/desktop.rs: //! The desktop's Generate Image panel: its state, the threads that ask ArtCraft and read and write files, and what
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// ArtCraft answered.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Cancelled when the account changes. Turning ArtCraft off leaves it alone.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Cancelled when the account or this state goes, and when ArtCraft is turned off.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// How many times an account was left or ArtCraft was turned off, so that news from before the last time can be told
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Looks whether the app left a picture unfinished, also while ArtCraft is turned off. Only then the sign-in is read without
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Opens or rereads the records of `id` to finish its pictures while the app does not use ArtCraft. The account stays
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Schedules another check or tells the person when the checks run out with ArtCraft off.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Shows the picture that waits for ArtCraft or for the person, when the panel shows none, and leaves one that is gone.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Stops an unsent request when the account changes, a sign-out starts, ArtCraft is turned off, or permission is revoked.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Tells of a picture that the app gave up while it does not use ArtCraft. Otherwise the panel shows why.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// The accounts whose unanswered pictures a look reported, and whether ArtCraft was on then.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// The last search failed because ArtCraft did not answer it.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// The person asked to reach ArtCraft again.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// The records and the generator of the signed-in account. It stays while ArtCraft is turned off, so that the pictures that
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// The sign-in and the records that were opened to finish pictures while the app does not use ArtCraft.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Turns the panel off with ArtCraft: closes it and its question, and stops a request that has not gone out. The pictures
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Whether the panel may ask ArtCraft for something: ArtCraft is on, and the open account is the one that is signed in and
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// Whether the person is acting on a panel that belongs to an open account, with ArtCraft on.
+crates/ui-egui/src/artcraft_generate/desktop.rs: /// shown. After ArtCraft was turned on again that is not known until the sign-in was read.
+crates/ui-egui/src/artcraft_generate/desktop.rs: NotSent::Automation => app.status(tl!("Only the person using the app can spend ArtCraft credits.")),
+crates/ui-egui/src/artcraft_generate/desktop.rs: app.status(tl!("Your ArtCraft account is still being checked, so nothing was sent. Try again in a moment."));
+crates/ui-egui/src/artcraft_generate/desktop.rs: tell(app, ctx, tl!("The app could not check for unfinished pictures. Turn on ArtCraft in Preferences to see more.").to_owned());
+crates/ui-egui/src/artcraft_generate/desktop.rs: tell_when_hidden(app, ctx, tl!("The app could not finish a picture. Turn on ArtCraft in Preferences to see more.").to_owned());
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("ArtCraft could not be reached, so nothing was sent.")
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("ArtCraft did not answer about your picture. Turn on ArtCraft in Preferences to find it.")
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("ArtCraft did not answer about your picture. Window > Generate Image asks about it.")
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("ArtCraft did not make the picture. Turn on ArtCraft in Preferences to see more."),
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("ArtCraft did not make the picture. Window > Generate Image tells more."),
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("The picture could not be downloaded. Turn on ArtCraft in Preferences to try again.")
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("Your picture is not saved on this computer yet. Turn on ArtCraft in Preferences to try again.")
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("Your picture is ready, but ArtCraft could not make it private. Turn on ArtCraft in Preferences to try again."),
+crates/ui-egui/src/artcraft_generate/desktop.rs: tl!("Your picture is ready, but ArtCraft could not make it private. Window > Generate Image tells more."),
+crates/ui-egui/src/artcraft_generate/desktop/panel.rs: /// What a workspace that kept the panel shows while the app does not use ArtCraft.
+crates/ui-egui/src/artcraft_generate/desktop/panel.rs: Text::new(tl!("This app does not use ArtCraft now. Turn it on in Preferences to make pictures.")).shade(Shade::Muted).show(ui);
+crates/ui-egui/src/artcraft_generate/desktop/panel.rs: Text::new(tl!("This version of the app does not use ArtCraft.")).shade(Shade::Muted).show(ui);
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: // Also when ArtCraft has answered about something else since.
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: // ArtCraft does not accept the session any more while a picture is being finished.
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: // ArtCraft is asked again for a picture that it did not find.
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: // Its answer shows that ArtCraft can be reached, and the previews are read from the new file.
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: /// Another Craft app signed in to the same account again while this one does not use ArtCraft.
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: /// Turns ArtCraft on or off, as the checkbox in Preferences does.
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: assert!(!rig.says("ArtCraft is not responding right now."));
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: assert!(!rig.says("Use another ArtCraft account?"));
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: assert!(rig.says("ArtCraft is not responding right now."));
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: assert!(rig.says("Send to ArtCraft?"));
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: assert!(rig.says("This app does not use ArtCraft now."));
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: assert!(status.contains(says) && status.contains("Turn on ArtCraft in Preferences"), "{status}");
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: assert_eq!(rig.app.ui.status, "The picture could not be downloaded. Turn on ArtCraft in Preferences to try again.");
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: let notice = "Your picture is not saved on this computer yet. Turn on ArtCraft in Preferences to try again.";
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: rig.see("Did ArtCraft start this picture?");
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: rig.until("the failure", |rig| rig.app.ui.status.contains("ArtCraft did not make the picture. Turn on ArtCraft"));
+crates/ui-egui/src/artcraft_generate/desktop/tests.rs: rig.until("the notice", |rig| rig.app.ui.status.contains("did not answer about your picture. Turn on ArtCraft"));
+crates/ui-egui/src/brand.rs: //! The ArtCraft mark (`docs/brand/`) is a trademark that is shown only as supplied, in blue or in
+crates/ui-egui/src/brand.rs: /// The ArtCraft mark as the icon of a button on the title bar. The bar's color picks the supplied
+crates/ui-egui/src/brand.rs: /// The colors the ArtCraft mark is supplied in, each 1024 px square on a transparent ground.
+crates/ui-egui/src/brand.rs: /// The store that holds the ArtCraft mark's texture for each color and size it is drawn at.
+crates/ui-egui/src/chrome.rs: /// The ArtCraft mark is drawn square, unrotated and untinted inside its button, from a texture with one texel for
+crates/ui-egui/src/chrome.rs: /// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
+crates/ui-egui/src/chrome.rs: /// The start of the bar: the brand mark (the OS draws its own icon in a native frame), the ArtCraft mark, Home and the
+crates/ui-egui/src/lib.rs: /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
+crates/ui-egui/src/menus/tree.rs: // The web build keeps no ArtCraft sign-in.
+crates/ui-egui/src/menus/tree.rs: /// Whether Window leaves out Generate Image: the window has no ArtCraft account page, or Use ArtCraft in This App is
+crates/ui-egui/src/menus/tree.rs: panels.push(panel("ArtCraft Library", crate::panels::ARTCRAFT_LIBRARY_ID));
+crates/ui-egui/src/palette.rs: /// use ArtCraft. A pick shows the panel, and a second pick leaves it showing rather than hiding it
+crates/ui-egui/src/panel_docking.rs: // A panel that closed together with the ArtCraft Library panel comes back without it.
+crates/ui-egui/src/panel_docking.rs: // Injected input on a tab, an icon or a title bar does not uncover the ArtCraft Library panel.
+crates/ui-egui/src/panel_docking.rs: // The Fonts, ArtCraft Library and Generate Image panels pad their own parts and draw their rules to the group's
+crates/ui-egui/src/panel_docking.rs: /// ArtCraft Library panel that was closed before it stays closed, and one that was covered closes when it would show.
+crates/ui-egui/src/panel_docking.rs: /// Scripts, control requests, AI agents and injected input do not open the ArtCraft Library panel.
+crates/ui-egui/src/panel_docking.rs: /// The panels of the ArtCraft account, which open as tabs of one group. They are in no [`ICON_PANEL_GROUPS`] row, so the
+crates/ui-egui/src/panel_docking.rs: /// Whether `layout` has the ArtCraft Library panel in front of its group and not minimized, or, in a column collapsed to
+crates/ui-egui/src/panel_docking.rs: /// Why automation does not open the ArtCraft Library panel.
+crates/ui-egui/src/panel_docking.rs: /// automation does. When automation brings the ArtCraft Library panel into view, [`show`] closes it before it is drawn.
+crates/ui-egui/src/panel_docking.rs: /// sample controls and the scrolling list; ArtCraft Library for its folder list, footer and the scrolling pictures;
+crates/ui-egui/src/panel_docking.rs: pub(crate) const ONLY_THE_PERSON: &str = "Only the person using the app can open their ArtCraft library.";
+crates/ui-egui/src/panel_docking.rs: return Err("Generate Image needs Use ArtCraft in This App, on Preferences › ArtCraft Account".into());
+crates/ui-egui/src/panels.rs: /// The ArtCraft Library panel. The web build keeps no ArtCraft sign-in, so it has no such panel.
+crates/ui-egui/src/panels/image_trace/enlarge.rs: Line::SignIn => tl!("Sign in to ArtCraft to use it. You can trace without it. No credits used.").into(),
+crates/ui-egui/src/panels/image_trace/enlarge.rs: if Button::new(tl!("Sign In")).tooltip(tl!("Sign in to ArtCraft in your browser")).show(ui).clicked() {
+crates/ui-egui/src/panels/image_trace/enlarge/tests.rs: /// The web, a nightly and a window with Use ArtCraft in This App turned off have no row.
+crates/ui-egui/src/panels/image_trace/enlarge/tests.rs: assert!(on(&panel) && panel.shows("Sign in to ArtCraft to use it. You can trace without it. No credits used."));
+crates/ui-egui/src/panels/libraries.rs: /// Where the pictures of the person's ArtCraft account are: they are in no library here.
+crates/ui-egui/src/panels/libraries.rs: /// line about the ArtCraft account.
+crates/ui-egui/src/panels/libraries.rs: tl!("For pictures in your ArtCraft account, open ArtCraft Library.")
+crates/ui-egui/src/prefs_dialog.rs: /// The English names of the window's pages: the preference categories, then ArtCraft Account where the host keeps a
+crates/ui-egui/src/prefs_dialog/model.rs: "While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorz-cli mcp. Agents open and save
+crates/ui-egui/src/prefs_dialog/model.rs: // The ArtCraft account, a page of its own too: signing in and out and its one setting happen at once.
+crates/ui-egui/src/prefs_dialog/model.rs: /// The framework's Agents page over the agent settings in the draft. With the suite's `AI-MCP` flag the ArtCraft
+crates/ui-egui/src/services.rs: /// Preferences › ArtCraft Account and Window › Generate Image: the account service, where the sign-in and the pictures
+crates/ui-egui/src/state.rs: (crate::panels::ARTCRAFT_LIBRARY_ID, "ArtCraft Library", "image"),
+crates/ui-egui/src/state.rs: /// Preferences › ArtCraft Account: whether this app uses ArtCraft, on in a file that doesn't say.
+crates/ui-egui/src/unsaved.rs: /// `{pending: "saving"}`. Quit first asks about a picture being made with ArtCraft, before any document
+packaging/linux/flatpak/com.pintaz.vectorz.bundle.yml: - --filesystem=xdg-data/ArtCraft/versions:ro
+packaging/linux/flatpak/com.pintaz.vectorz.yml: - --filesystem=xdg-data/ArtCraft/versions:ro
+packaging/windows/check-install-policy.ps1: $directories['CraftSuiteFolder'][1] -ne 'ArtCraft') { throw 'Expected the app under the ArtCraft suite folder.' }
+packaging/windows/check-install-policy.ps1: $machineFolder = (Join-Path $machineRoot "ArtCraft\$($policy.name)") + '\'
+packaging/windows/check-install-policy.ps1: $userDefault = (Join-Path $env:LOCALAPPDATA "Programs\ArtCraft\$($policy.name)") + '\'
+packaging/windows/check-install-policy.ps1: $wanted = if ($scope -eq '1') { $machineFolder } else { (Join-Path $env:LOCALAPPDATA "Programs\ArtCraft\$($policy.name)") + '\' }
+packaging/windows/check-install-policy.ps1: if ($dirs['INSTALLFOLDER'][0] -ne 'CraftSuiteFolder' -or $dirs['CraftSuiteFolder'][1] -ne 'ArtCraft' -or
+packaging/windows/check-install-policy.ps1: throw 'Launcher new-install folder must be under the per-user ArtCraft suite root.'
+packaging/windows/install-policy.wxi: <Control Id="Info" Type="Text" X="20" Y="50" Width="330" Height="30" Text="{\CraftScopeText}An update keeps the existing folder. New copies use the ArtCraft fol
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder" Value="[%ProgramFiles(x86)]\ArtCraft\VectorZ\" After="CraftRestoreUserFolder" Sequence="ui" C
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder" Value="[%ProgramW6432]\ArtCraft\VectorZ\" After="CraftRestoreUserFolder" Sequence="ui" Condit
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder32" Value="[%ProgramFiles]\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder" Sequence="ui" C
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultUserFolder" Value="[LocalAppDataFolder]Programs\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder" Sequenc
+packaging/windows/install-policy.wxi: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultUserFolder" Value="[LocalAppDataFolder]Programs\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder32" Seque

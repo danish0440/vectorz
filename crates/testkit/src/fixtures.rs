@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorz_color::{Color, Paint};
 use vectorz_doc::{Appearance, Document, Node, NodeId, NodeKind};
 use vectorz_engine::Session;
-use vectorz_geom::{PathData, Rect, shapes};
 
 /// Execute a command and panic with context on error.
 #[track_caller]
@@ -50,6 +50,38 @@ pub fn star(s: &mut Session, cx: f64, cy: f64, r1: f64, r2: f64) -> NodeId {
 }
 pub fn select(s: &mut Session, ids: &[NodeId]) {
     exec(s, "select.set", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
+}
+
+/// Place `png` as `cut.png` with `params` (`file.place`'s, besides `name` and `dataBase64`), then
+/// cut the placed image's pixel data short right after its first `IDAT` chunk's type, as a
+/// document saved with a damaged image holds it: the header still reads, but the renderer can't
+/// decode the image and draws nothing. Place refuses such a file, so tests cut a placed one. The
+/// image is stored under the key of its new bytes. → `file.place`'s reply.
+pub fn place_cut_png(s: &mut Session, png: &[u8], params: Value) -> Value {
+    let mut p = json!({"name": "cut.png", "dataBase64": vectorz_format::base64_encode(png)});
+    if let (Some(o), Value::Object(extra)) = (p.as_object_mut(), params) {
+        o.extend(extra);
+    }
+    let r = exec(s, "file.place", p);
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let old = im.key.clone();
+    let mut bytes = doc.images[&old].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorz_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(Node { kind: NodeKind::Image(im), .. }) = doc.node_mut(id) {
+        im.key = key;
+    }
+    let mut shown = false;
+    doc.visit_images(|_, im| shown |= im.key == old);
+    if !shown {
+        doc.images.remove(&old);
+    }
+    r
 }
 
 /// The three standard fixture states for sweeping commands.
@@ -231,20 +263,72 @@ impl DocBuilder {
     }
 }
 
-/// All non-layer nodes of a document in paint order.
+/// Objects that draw something other than their own paths, each with what it is: a square with a Zig
+/// Zag, one that a Transform effect copies, a compound shape that excludes where its two squares
+/// overlap, and a square with a 3D Extrude. They draw within (0, 0) to (100, 100) or near it.
+pub fn live_art() -> Vec<(&'static str, Node)> {
+    let square = |id, at: f64| {
+        let fill = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.8, 0.2)), Paint::None, 0.0);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(at, at, at + 30.0, at + 30.0)), fill)
+    };
+    let with = |effect: &str, params: Value| {
+        let mut n = square(500, 20.0);
+        n.appearance.effects.push(vectorz_doc::Effect { id: effect.into(), params, visible: true });
+        n
+    };
+    let mut front = square(502, 35.0);
+    front.extras_mut().shape_mode = vectorz_doc::ShapeMode::Exclude;
+    let mut excluded = Node::group(NodeId(500), vec![Arc::new(square(501, 20.0)), Arc::new(front)]);
+    excluded.extras_mut().compound_shape = true;
+    excluded.appearance.set_fill(Paint::solid(Color::rgb(0.9, 0.8, 0.2)));
+    vec![
+        ("Zig Zag", with("distort.zigZag", json!({"size": 4, "ridges": 3}))),
+        ("Transform copy", with("distort.transform", json!({"moveH": 35, "copies": 1}))),
+        ("Exclude", excluded),
+        ("3D Extrude", with("threeD.extrude", json!({"depth": 20, "position": "isometricTop"}))),
+    ]
+}
+
+/// A 200 × 200 pt document with a square painted by pattern "Tile", whose 100 pt tile holds `art`.
+pub fn tiled(art: Node) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let mut def = vectorz_doc::PatternDef::new("Tile", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+    d.patterns.push(def);
+    insert_square(&mut d, Appearance::basic(vectorz_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0), None);
+    d
+}
+
+/// A 200 × 200 pt document with a red square whose opacity mask is `art`.
+pub fn masked(art: Node) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    insert_square(&mut d, red, Some(vectorz_doc::OpacityMask::new(art, true)));
+    d
+}
+
+/// Put a 180 pt square into the layer of 200 × 200 pt document `d`.
+fn insert_square(d: &mut Document, appearance: Appearance, mask: Option<vectorz_doc::OpacityMask>) {
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 190.0)), appearance);
+    n.extras_mut().mask = mask.map(Box::new);
+    let layer = d.default_layer();
+    d.insert(layer, 0, n).unwrap();
+}
+
+/// All nodes of a document other than layers and ruler guides, in paint order.
 pub fn art_nodes(doc: &Document) -> Vec<&Node> {
     let mut v = Vec::new();
     doc.walk(|n| {
-        if !n.is_layer() {
+        if !n.is_layer() && !n.is_ruler_guide() {
             v.push(n)
         }
     });
     v
 }
 
-/// Ids of the top-level art (direct children of layers), bottom first.
+/// Ids of the top-level art (direct children of layers other than ruler guides), bottom first.
 pub fn top_level_ids(doc: &Document) -> Vec<NodeId> {
-    doc.layers.iter().flat_map(|l| l.children().into_iter().flatten().map(|n| n.id)).collect()
+    doc.layers.iter().flat_map(|l| l.children().into_iter().flatten().filter(|n| !n.is_ruler_guide()).map(|n| n.id)).collect()
 }
 
 /// Every node id (layers included), paint order.

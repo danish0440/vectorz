@@ -1,0 +1,33 @@
+[package]
+name = "vectorz-engine-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorZ helpers that the engine's test crates share"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+doctest = false
+
+# No test-only features here: they would also be on in a build of the whole workspace without its
+# tests. Each test crate turns them on in its dev-dependencies.
+[dependencies]
+vectorz-engine = { workspace = true }
+vectorz-color = { workspace = true }
+vectorz-doc = { workspace = true }
+vectorz-format = { workspace = true }
+vectorz-render = { workspace = true }
+vectorz-tools = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+crc32fast = { workspace = true }
+image = { workspace = true }
+serde_json = { workspace = true }
+
+# The files of other crates that this crate compiles or its tests read, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/engine/src/tests/support/shared"]

@@ -1,16 +1,63 @@
-//! Effect › Artistic (Cutout, Film Grain, Neon Glow, Poster Edges). Original filters built from
-//! public behaviour documentation:
+//! Effect › Artistic (Cutout, Dry Brush, Film Grain, Fresco, Paint Daubs and Palette Knife; the others
+//! are in `drawn` and `paint`). Original filters built from public behavior documentation:
 //! <https://helpx.adobe.com/illustrator/using/summary-effects.html> and
 //! <https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html>.
 //! These are visual approximations, not reproductions of a proprietary algorithm.
 
-use super::edges::sobel;
+use super::patches::{Canvas, JUDGE};
 use super::pixelate::{Place, cell, rand};
-use super::texture::{luma, premultiply, straight};
-use super::{PixelSpace, blur_plane};
-use vectorz_geom::Point;
+use super::texture::{luma, premultiply, smooth_noise, straight};
+use super::{PixelSpace, blur_plane, pick};
+use craft_geom::Point;
+
+const MARGIN: f64 = 1.0;
 
 const SALT_FILM: u64 = 256;
+const SALT_DAUB: u64 = 272;
+
+/// Paint Daubs' brush types, in the Brush Type menu's order: (label, parameter value).
+/// Illustrator's list: <https://helpx.adobe.com/illustrator/using/filter-effects.html#paint_daubs>.
+pub const PAINT_DAUB_BRUSH_TYPES: [(&str, &str); 6] = [
+    ("Simple", "simple"),
+    ("Light Rough", "lightRough"),
+    ("Dark Rough", "darkRough"),
+    ("Wide Sharp", "wideSharp"),
+    ("Wide Blurry", "wideBlurry"),
+    ("Sparkle", "sparkle"),
+];
+
+/// A Paint Daubs brush ([`PAINT_DAUB_BRUSH_TYPES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintDaubBrush {
+    Simple,
+    LightRough,
+    DarkRough,
+    WideSharp,
+    WideBlurry,
+    Sparkle,
+}
+
+impl PaintDaubBrush {
+    const ALL: [PaintDaubBrush; 6] = [
+        PaintDaubBrush::Simple,
+        PaintDaubBrush::LightRough,
+        PaintDaubBrush::DarkRough,
+        PaintDaubBrush::WideSharp,
+        PaintDaubBrush::WideBlurry,
+        PaintDaubBrush::Sparkle,
+    ];
+
+    /// The brush of Brush Type `value` (a [`PAINT_DAUB_BRUSH_TYPES`] value, any case); Simple otherwise.
+    pub fn parse(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("wideRough") {
+            return PaintDaubBrush::WideSharp;
+        }
+        if value.eq_ignore_ascii_case("hue") {
+            return PaintDaubBrush::WideBlurry;
+        }
+        pick(&PAINT_DAUB_BRUSH_TYPES, &Self::ALL, value, PaintDaubBrush::Simple)
+    }
+}
 
 /// Keep the last cell's four corner values: magnified adjacent pixels often share a cell.
 /// The cache changes only cost, never the field, and needs constant storage per raster.
@@ -155,8 +202,15 @@ fn soften(planes: &mut [Vec<f32>], alpha: &[f32], w: usize, h: usize, sigma: f64
 
 /// The pixels' straight colour channels and their coverage (0..1), as planes.
 fn planes(px: &[[u8; 4]]) -> ([Vec<f32>; 3], Vec<f32>) {
-    let colours = px.iter().map(|p| straight(*p)).collect::<Vec<_>>();
-    (std::array::from_fn(|k| colours.iter().map(|c| c[k]).collect()), px.iter().map(|p| f32::from(p[3]) / 255.0).collect())
+    let mut colours = std::array::from_fn(|_| Vec::with_capacity(px.len()));
+    let mut alpha = Vec::with_capacity(px.len());
+    for &p in px {
+        for (plane, channel) in colours.iter_mut().zip(straight(p)) {
+            plane.push(channel);
+        }
+        alpha.push(f32::from(p[3]) / 255.0);
+    }
+    (colours, alpha)
 }
 
 /// Cutout: the object as flat pieces of coloured paper. Its colours, softened as `simplicity`
@@ -208,63 +262,151 @@ pub(super) fn cutout(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
     }
 }
 
-/// Poster Edges: the object's colours posterized to `posterization` + 2 (2..8) levels per
-/// channel, with black lines drawn on the edges of any of its colour channels and of its outline. `thickness` (0..10) widens the lines and
-/// `intensity` (0..10) darkens them and lets fainter edges take a line. Coverage is kept.
-pub(super) fn poster_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, thickness: f64, intensity: f64, posterization: f64) {
-    if !([thickness, intensity, posterization].iter().all(|v| v.is_finite()) && space.px.is_finite() && space.px > 0.0) {
-        return;
-    }
-    let steps = (posterization.round().clamp(0.0, 6.0) + 1.0) as f32;
-    // The edges of each premultiplied channel (so the object's outline too), a step of 1 reading 1.
-    let mut edges = vec![0.0f32; px.len()];
-    for k in 0..4 {
-        let plane: Vec<f32> = px.iter().map(|p| f32::from(p[k]) / 255.0).collect();
-        for (e, s) in edges.iter_mut().zip(sobel(&plane, w, h)) {
-            *e = e.max(s / 4.0);
-        }
-    }
-    // Wider lines spread the edges; scale them back up so a spread line stays as dark.
-    let sigma = (0.3 + 0.25 * thickness.clamp(0.0, 10.0)) / space.px;
-    blur_plane(&mut edges, w, h, sigma);
-    let gain = ((0.3 + 0.25 * intensity.clamp(0.0, 10.0)) * (1.0 + 1.5 * sigma.max(0.0))) as f32;
-    for (p, e) in px.iter_mut().zip(edges) {
-        if p[3] == 0 {
-            continue;
-        }
-        let t = ((e * gain - 0.25) / 0.5).clamp(0.0, 1.0);
-        let ink = t * t * (3.0 - 2.0 * t);
-        let c = straight(*p).map(|v| (v * steps).round() / steps * (1.0 - ink));
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
+/// The window (points, across and down) of a Paint Daubs dab `size` (1..50) wide; the wide brushes'
+/// are flat.
+fn paint_daub_window(size: f64, kind: PaintDaubBrush) -> (f64, f64) {
+    let size = size.clamp(1.0, 50.0);
+    match kind {
+        PaintDaubBrush::WideSharp | PaintDaubBrush::WideBlurry => (1.5 * size, 0.6 * size),
+        PaintDaubBrush::Simple | PaintDaubBrush::LightRough | PaintDaubBrush::DarkRough | PaintDaubBrush::Sparkle => (size, size),
     }
 }
 
-/// How far (document units) Neon Glow's glow spreads at `size` (-24..24).
-pub(super) fn glow_spread(size: f64) -> f64 {
-    0.25 * size.abs().min(24.0)
+/// How far (document units) from a pixel the colours lie that Paint Daubs paints it with.
+pub(super) fn paint_daub_reach(size: f64, kind: PaintDaubBrush) -> f64 {
+    let (across, down) = paint_daub_window(size, kind);
+    // The dab, the softening of the blurry brush, and the neighbours that sharpen it.
+    0.5 * across.max(down) + 0.15 * size + 3.0 * MARGIN
 }
 
-/// Neon Glow: the object in dimmed greys, lit by `colour` glowing from its light areas (`size`
-/// above 0) or from its dark areas (below 0), spread as far as |`size`| (0..24) says and as
-/// strong as `brightness` (0..50). Coverage is kept.
-pub(super) fn neon_glow(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, size: f64, brightness: f64, colour: [f32; 3]) {
-    if !([size, brightness].iter().all(|v| v.is_finite()) && space.px.is_finite() && space.px > 0.0) {
+/// How many of the colours in a Paint Daubs dab are darker than the one it is painted with: light
+/// paint covers dark.
+const DAUB_SHARE: f64 = 0.7935;
+
+/// Paint Daubs: the object painted in thick dabs `size` (1..50) points wide in which the lighter
+/// paint covers the darker, their borders and the weave of the paint sharpened by `sharpness`
+/// (0..40). `kind` roughens the dabs with light or dark bristles, widens them, or adds sparkles.
+/// Coverage is kept.
+pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, size: f64, sharpness: f64, kind: PaintDaubBrush) {
+    if !([size, sharpness].iter().all(|v| v.is_finite()) && size > 0.0) {
         return;
     }
-    let strength = (brightness / 50.0).clamp(0.0, 1.0) as f32;
-    let tones: Vec<f32> = px.iter().map(|p| luma(straight(*p))).collect();
-    let alpha: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
-    let mut glow = [tones.iter().map(|l| if size < 0.0 { 1.0 - l } else { *l }).collect::<Vec<_>>()];
-    soften(&mut glow, &alpha, w, h, glow_spread(size) / space.px);
-    let [glow] = glow;
-    for ((p, tone), g) in px.iter_mut().zip(tones).zip(glow) {
-        if p[3] == 0 {
-            continue;
+    let (Some(place), Some(mut art)) = (Place::new(space, w, h), Canvas::new(px, w, h, space)) else { return };
+    // Wide dabs lie across the document: along the raster's columns in a view turned on its side.
+    // In between, where a window can't be turned, they gradually become square.
+    let (across, down) = paint_daub_window(size, kind);
+    let [a, b, ..] = space.to_doc.as_coeffs();
+    let (cos, sin) = if a.hypot(b) > 0.0 { (a / a.hypot(b), b / a.hypot(b)) } else { (1.0, 0.0) };
+    art.colour = art.ranked(((across * cos).hypot(down * sin), (across * sin).hypot(down * cos)), DAUB_SHARE);
+    let sharpness = sharpness.clamp(0.0, 40.0);
+    let size = size.clamp(1.0, 50.0);
+    match kind {
+        PaintDaubBrush::WideSharp => art.sharpen(1.5 * sharpness),
+        PaintDaubBrush::WideBlurry => {
+            art.soften(0.3 * size);
+            art.sharpen(0.3 * sharpness);
         }
-        // The greys dim as the glow brightens, and the glow is screened over them.
-        let base = tone * (1.0 - 0.6 * strength);
-        let lit = (3.0 * g * strength).clamp(0.0, 1.0);
-        let c = colour.map(|v| 1.0 - (1.0 - base) * (1.0 - v.clamp(0.0, 1.0) * lit));
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
+        PaintDaubBrush::Simple | PaintDaubBrush::LightRough | PaintDaubBrush::DarkRough | PaintDaubBrush::Sparkle => art.sharpen(sharpness),
     }
+    let tone = art.tone();
+    let own = |k: usize| f32::from(tone[k]);
+    let noise = |k: usize, size: f64| smooth_noise(SALT_DAUB, place.at(k % w, k / w), size) as f32;
+    let bristle = |k: usize| (2.0 * noise(k, 1.5 + 0.1 * size)).clamp(0.0, 1.0);
+    match kind {
+        PaintDaubBrush::LightRough => art.whiten(|k| 0.35 * bristle(k)),
+        PaintDaubBrush::DarkRough if art.black_ink() => {}
+        PaintDaubBrush::DarkRough => art.set_tone(|k| own(k) * (1.0 - 0.35 * bristle(k))),
+        // Bright specks on the lighter dabs.
+        PaintDaubBrush::Sparkle => art.whiten(|k| (8.0 * (noise(k, 4.0) - 0.45)).clamp(0.0, 1.0) * ((own(k) - 100.0) / 60.0).clamp(0.0, 1.0)),
+        PaintDaubBrush::Simple | PaintDaubBrush::WideSharp | PaintDaubBrush::WideBlurry => {}
+    }
+    art.paint(px);
+}
+
+/// Fresco: the object in short, coarse dabs on dark plaster. Its tones are spread so that the
+/// darkest fifth turns black and the lightest fifth white, and busy areas darken further.
+/// `brush_size` (1..10) and a smaller `brush_detail` (0..10) widen the dabs; `texture` (1..3)
+/// darkens the busy areas more. Coverage is kept.
+pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, brush_size: f64, brush_detail: f64, texture: f64) {
+    if ![brush_size, brush_detail, texture].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let Some(mut art) = Canvas::new(px, w, h, space) else { return };
+    let brush_size = brush_size.clamp(1.0, 10.0);
+    let coarse = 10.0 - brush_detail.clamp(0.0, 10.0);
+    let texture = texture.round().clamp(1.0, 3.0) as f32;
+    let tone = art.tone();
+    let spread = art.stretch(&tone, 0.2, 0.2);
+    // Light and dark marks narrower than the window: none in a plain area or along a plain edge.
+    let window = art.square(4.0 + 0.35 * brush_size + 0.1 * coarse);
+    let without_light = art.lightest(&art.darkest(&tone, &window), &window);
+    let without_dark = art.darkest(&art.lightest(&tone, &window), &window);
+    art.set_tone(|k| {
+        let (own, busy) = (f32::from(tone[k]), f32::from(without_dark[k].saturating_sub(without_light[k])));
+        let dabbed = spread[usize::from(tone[k])] * (-(0.03 + 0.01 * texture) * (busy - 9.0).max(0.0)).exp();
+        // A little of the first colour glimmers in the dark of a busy area.
+        dabbed.max(0.16 * (own - 30.0 * (texture - 1.0)).max(0.0) * (busy / 6.0).min(1.0))
+    });
+    let side = 2.0 + 0.3 * brush_size + 0.1 * coarse;
+    art.dab(0.0, side, side + JUDGE);
+    art.paint(px);
+}
+
+/// How wide (points) Dry Brush's dabs are at Brush Size `size` (1..10) and Brush Detail `detail`
+/// (0..10; 10 keeps the most detail).
+fn dry_brush_side(size: f64, detail: f64) -> f64 {
+    3.0 + 0.7 * size.clamp(1.0, 10.0) + 0.3 * (10.0 - detail.clamp(0.0, 10.0))
+}
+
+/// How far (document units) Dry Brush reads from a pixel: its dabs, and what softens or judges them.
+pub(super) fn dry_brush_reach(size: f64, detail: f64) -> f64 {
+    0.5 * dry_brush_side(size, detail) + JUDGE + 2.0 * MARGIN
+}
+
+/// Dry Brush: the object in small, flat dabs that meet at crisp borders. A
+/// larger `size` (1..10) and a smaller `detail` (0..10) paint wider dabs, and `texture` (1..3)
+/// keeps the dabs' colours stronger. Coverage is kept.
+pub(super) fn dry_brush(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, size: f64, detail: f64, texture: f64) {
+    if ![size, detail, texture].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let Some(mut art) = Canvas::new(px, w, h, space) else { return };
+    let side = dry_brush_side(size, detail);
+    art.dab(4.0 - texture.clamp(1.0, 3.0), side, side + JUDGE);
+    art.paint(px);
+}
+
+/// How often Palette Knife goes over the object at Stroke Detail `detail` (1..3): each time
+/// smooths the outlines of its patches.
+fn palette_knife_passes(detail: f64) -> u8 {
+    4 - detail.round().clamp(1.0, 3.0) as u8
+}
+
+/// How wide (points) the window is that Softness `softness` (0..10) blurs the patches over.
+fn palette_knife_blur(softness: f64) -> f64 {
+    0.7 * softness.clamp(0.0, 10.0)
+}
+
+/// How far (document units) from a pixel the colours lie that Palette Knife paints it with.
+pub(super) fn palette_knife_reach(stroke_size: f64, stroke_detail: f64, softness: f64) -> f64 {
+    0.5 * stroke_size.clamp(1.0, 50.0) * f64::from(palette_knife_passes(stroke_detail)) + 0.5 * palette_knife_blur(softness) + 2.0 * MARGIN
+}
+
+/// Artistic › Palette Knife: the object in flat patches about `stroke_size` (1..50) points wide,
+/// each of the commonest tone there, with their hues smeared as widely. A smaller `stroke_detail`
+/// (1..3) rounds the patches' outlines, and `softness` (0..10) blurs them. Coverage is kept.
+pub(super) fn palette_knife(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, stroke_size: f64, stroke_detail: f64, softness: f64) {
+    if ![stroke_size, stroke_detail, softness].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let Some(mut art) = Canvas::new(px, w, h, space) else { return };
+    let side = stroke_size.clamp(1.0, 50.0);
+    let mut tone = art.tone();
+    for _ in 0..palette_knife_passes(stroke_detail) {
+        tone = art.commonest(&tone, side);
+    }
+    let tone = art.mean(&tone, palette_knife_blur(softness));
+    art.soften(side);
+    art.set_tone(|k| tone[k]);
+    art.paint(px);
 }
