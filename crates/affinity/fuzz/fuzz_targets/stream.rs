@@ -7,5 +7,6 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|stream: &[u8]| {
     let _ = vectorz_affinity::stream::parse(stream);
     let file = vectorz_affinity::synth::container(&[("doc.dat", stream, vectorz_affinity::synth::Method::Stored)], None);
-    let _ = vectorz_affinity::read(&file, vectorz_affinity::Limits { max_entry: 16 << 20, max_total: 64 << 20 });
+    let limits = vectorz_affinity::Limits { max_entry: 16 << 20, max_total: 64 << 20, ..Default::default() };
+    let _ = vectorz_affinity::read(&file, limits);
 });

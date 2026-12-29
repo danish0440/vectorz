@@ -1,127 +1,122 @@
 //! DXF export through the commands: options, artboards, selection, images, and the formats that
-//! can't be written (DWG, PICT).
+//! can't be written (PICT, which opens, and PageMaker).
 
 use serde_json::{Value, json};
 
 use super::*;
 
-fn session(width: f64, height: f64, artboards: usize) -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": width, "height": height, "artboards": artboards})).unwrap();
-    s
-}
+include!("../../tests/support/cmd/fileio/tests_dxf.rs");
 
-fn b64(v: &Value) -> Vec<u8> {
-    vectorz_format::base64_decode(v["dataBase64"].as_str().expect("dataBase64")).unwrap()
-}
+/// Where the clipping path of [`clipped_board`] starts, and how many of the members of its layer a
+/// drawing cropped to the artboard holds: the one on the artboard when the clipping path is on the
+/// artboard too, and none when it is right of it.
+const CLIPPED_BOARDS: [(f64, usize); 2] = [(5.0, 1), (150.0, 0)];
 
-fn text(v: &Value) -> String {
-    String::from_utf8(b64(v)).unwrap()
-}
-
-/// The value after header variable `var`.
-fn header(dxf: &str, var: &str) -> Option<String> {
-    let lines: Vec<&str> = dxf.lines().collect();
-    let i = lines.iter().position(|l| *l == var)?;
-    lines.get(i + 2).map(|s| s.to_string())
-}
-
-/// The entity types of a DXF, in order.
-fn entities(dxf: &str) -> Vec<String> {
-    let lines: Vec<&str> = dxf.lines().collect();
-    let start = lines.windows(3).position(|w| w[1] == "ENTITIES" && w[0].trim() == "2").unwrap();
-    let pairs: Vec<(&str, &str)> = lines[start + 2..].chunks(2).map(|p| (p[0].trim(), p[1])).collect();
-    pairs.iter().take_while(|p| p.1 != "ENDSEC").filter(|p| p.0 == "0").map(|p| p.1.to_string()).collect()
-}
-
-/// Two artboards side by side, a rectangle on each.
-fn two_boards() -> Session {
-    let mut s = session(100.0, 100.0, 2);
-    let second = s.doc().unwrap().doc.artboards[1].rect.x0;
-    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": second + 10.0, "y": 10, "width": 30, "height": 30})).unwrap();
-    s
-}
-
-#[test]
-fn export_writes_dxf_of_the_chosen_version() {
-    let mut s = two_boards();
-    let r = s.execute("document.export", &json!({"format": "dxf"})).unwrap();
-    assert_eq!(r["format"], "dxf");
-    let dxf = text(&r);
-    assert_eq!(header(&dxf, "$ACADVER").as_deref(), Some("AC1032"));
-    assert_eq!(header(&dxf, "$INSUNITS").as_deref(), Some("4"), "millimetres by default");
-    assert_eq!(entities(&dxf), ["LWPOLYLINE", "HATCH", "LWPOLYLINE", "HATCH"], "the whole document, origin at the first artboard");
-    for (v, acadver) in [("R12", "AC1009"), ("R14", "AC1014"), ("2000", "AC1015"), ("2004", "AC1018"), ("2013", "AC1027")] {
-        let r = s.execute("document.exportDxf", &json!({"version": v})).unwrap();
-        assert_eq!(header(&text(&r), "$ACADVER").as_deref(), Some(acadver), "{v}");
+/// A 100 × 100 pt document whose layer has an unpainted clipping path, 10 pt wide from `left`, and
+/// two black rectangles, the first on the artboard and the second right of it.
+fn clipped_board(left: f64) -> vectorz_doc::Document {
+    use std::sync::Arc;
+    use vectorz_color::{Color, Paint};
+    use vectorz_doc::{Appearance, Document, Node, NodeKind};
+    let mut doc = Document::new(100.0, 100.0);
+    let mut rectangle = |x, fill| {
+        Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 10.0, x + 10.0, 20.0)),
+            Appearance::basic(fill, Paint::None, 0.0),
+        )
+    };
+    let mut clip = rectangle(left, Paint::None);
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
     }
-    // A number reads as a version too; serialize gives the same bytes.
-    assert_eq!(header(&text(&s.execute("document.exportDxf", &json!({"version": 2007})).unwrap()), "$ACADVER").as_deref(), Some("AC1021"));
-    let ser = s.execute("document.serialize", &json!({"format": "dxf", "unit": "in"})).unwrap();
-    assert_eq!(header(&text(&ser), "$INSUNITS").as_deref(), Some("1"));
+    let inside = rectangle(10.0, Paint::solid(Color::BLACK));
+    let outside = rectangle(170.0, Paint::solid(Color::BLACK));
+    let NodeKind::Layer { clip: clipping, children, .. } = &mut Arc::make_mut(&mut doc.layers[0]).kind else { panic!("expected a layer") };
+    *clipping = true;
+    *children = vec![Arc::new(clip), Arc::new(inside), Arc::new(outside)];
+    doc
 }
 
 #[test]
-fn use_artboards_writes_one_drawing_per_artboard() {
+fn cropped_cad_export_writes_a_clipping_layer_s_members_only_with_its_path_on_the_artboard() {
+    use vectorz_render::effects::stroke::with_trim_inner_lobes;
+
+    let p = json!({"version": "2000", "includeHatches": false});
+    for (left, members) in CLIPPED_BOARDS {
+        let doc = clipped_board(left);
+        let expected = vec!["LWPOLYLINE"; members];
+        for trim in [false, true] {
+            let files = with_trim_inner_lobes(trim, || dxf::encode(&doc, &p, Some(true), false)).unwrap().files;
+            let bytes = &files[0].1;
+            assert_eq!(entities(std::str::from_utf8(bytes).unwrap()), expected, "DXF, path from {left}, trimming {trim}");
+
+            #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+            {
+                vectorz_cad::dwg::allow_in_process();
+                let files = with_trim_inner_lobes(trim, || dxf::encode(&doc, &p, Some(true), true)).unwrap().files;
+                let (decoded, _) = craft_dwg::decode(&files[0].1, craft_dwg::Limits::DEFAULT).unwrap();
+                assert_eq!(entities(std::str::from_utf8(&decoded).unwrap()), expected, "DWG, path from {left}, trimming {trim}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cropped_wmf_writes_a_clipping_layer_s_members_only_with_its_path_on_the_artboard() {
+    check_metafile_members(vectorz_metafile::Kind::Wmf);
+}
+
+#[test]
+fn cropped_pict_writes_a_clipping_layer_s_members_only_with_its_path_on_the_artboard() {
+    check_metafile_members(vectorz_metafile::Kind::Pict);
+}
+
+fn check_metafile_members(kind: vectorz_metafile::Kind) {
+    use vectorz_metafile::Kind;
+    use vectorz_render::effects::stroke::with_trim_inner_lobes;
+
+    for (left, members) in CLIPPED_BOARDS {
+        let doc = clipped_board(left);
+        for trim in [false, true] {
+            let files = with_trim_inner_lobes(trim, || super::metafile::encode(&doc, &json!({}), Some(true), kind)).unwrap().files;
+            let bytes = &files[0].1;
+            // A picture without art opens as an empty document.
+            let imported = if kind == Kind::Pict {
+                vectorz_metafile::import_pict(bytes).unwrap().document
+            } else {
+                vectorz_metafile::import(bytes).unwrap().document
+            };
+            let mut paths = 0;
+            imported.walk(|n| paths += usize::from(n.path_data().is_some()));
+            assert_eq!(paths, members, "{kind:?}, path from {left}, trimming {trim}");
+        }
+    }
+}
+
+/// `binary` writes every drawing as a binary DXF that opens again, through both commands and to a
+/// file; ASCII by default, and with CNC / CAM.
+#[test]
+fn binary_writes_a_binary_dxf_that_opens_again() {
+    let is_binary = |bytes: &[u8]| bytes.starts_with(vectorz_cad::import::BINARY_SENTINEL);
     let mut s = two_boards();
-    let r = s.execute("document.export", &json!({"format": "dxf", "useArtboards": true})).unwrap();
+    for p in [json!({}), json!({"binary": false}), json!({"dxfPreset": "cnc"})] {
+        assert!(!is_binary(&b64(&s.execute("document.exportDxf", &p).unwrap())), "{p}");
+    }
+    let r = s.execute("document.export", &json!({"format": "dxf", "useArtboards": true, "binary": true})).unwrap();
     let files = r["files"].as_array().unwrap();
-    let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["Untitled-1-Artboard-1.dxf", "Untitled-1-Artboard-2.dxf"]);
-    for f in files {
-        assert_eq!(entities(&text(f)), ["LWPOLYLINE", "HATCH"], "each holds the art over its artboard");
-    }
-    let r = s.execute("document.export", &json!({"format": "dxf", "useArtboards": true, "range": "2"})).unwrap();
-    assert!(r.get("files").is_none());
-    assert_eq!(entities(&text(&r)), ["LWPOLYLINE", "HATCH"]);
-    // Without artboards: the origin at the art's bounds.
-    let r = s.execute("document.export", &json!({"format": "dxf", "useArtboards": false, "unit": "pt"})).unwrap();
-    let dxf = text(&r);
-    assert_eq!(header(&dxf, "$LIMMIN").as_deref(), Some("0"));
-    assert!(s.execute("document.export", &json!({"format": "dxf", "artboard": 5})).is_err());
-    let e = s.execute("document.export", &json!({"format": "dxf", "range": "1-2"})).unwrap_err().to_string();
-    assert!(e.contains("useArtboards"), "{e}");
-}
-
-#[test]
-fn selected_only_exports_the_selection_in_its_layers() {
-    let mut s = two_boards();
-    s.execute("layer.new", &json!({"name": "Top"})).unwrap();
-    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
-    let line = s.execute("shape.line", &json!({"x1": 0, "y1": 90, "x2": 90, "y2": 90})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [line]})).unwrap();
-    let dxf = text(&s.execute("document.export", &json!({"format": "dxf", "selectedOnly": true})).unwrap());
-    assert_eq!(entities(&dxf), ["LWPOLYLINE"]);
-    assert!(dxf.contains("\n  2\nTop\n") && !dxf.contains("\n  2\nLayer 1\n"), "only the selection's layer");
-    s.execute("select.none", &json!({})).unwrap();
-    let e = s.execute("document.export", &json!({"format": "dxf", "selectedOnly": true})).unwrap_err().to_string();
-    assert!(e.contains("select something"), "{e}");
-    // Other formats take it too.
-    s.execute("select.set", &json!({"ids": [line]})).unwrap();
-    let svg = s.execute("document.serialize", &json!({"format": "svg", "selectedOnly": true})).unwrap()["text"].as_str().unwrap().to_string();
-    assert_eq!((svg.matches("<path").count(), svg.matches("<rect").count()), (1, 0), "{svg}");
-    assert!(svg.contains("id=\"Top\"") && !svg.contains("Layer"), "{svg}");
-}
-
-#[test]
-fn placed_images_come_back_as_linked_files() {
-    let mut s = super::tests_svg::image_session();
-    let r = s.execute("document.export", &json!({"format": "dxf", "rasterFormat": "jpeg"})).unwrap();
-    assert_eq!(entities(&text(&r)), ["IMAGE"]);
-    let linked = r["linked"].as_array().unwrap();
-    assert_eq!(linked.len(), 1);
-    assert!(linked[0]["name"].as_str().unwrap().ends_with(".jpg"));
-    assert_eq!(&b64(&linked[0])[..2], [0xFF, 0xD8]);
-    let dir = std::env::temp_dir().join(format!("vc-dxf-{}", std::process::id()));
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| is_binary(&b64(f))), "each artboard's drawing");
+    let dir = std::env::temp_dir().join(format!("vc-dxf-binary-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("plan.dxf").to_string_lossy().to_string();
-    let r = s.execute("document.exportDxf", &json!({"path": path})).unwrap();
-    assert_eq!(r["path"], path.as_str());
-    let png = r["linked"][0].as_str().unwrap();
-    assert!(png.ends_with(".png") && std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
-    assert!(std::fs::read_to_string(&path).unwrap().contains(&png.rsplit(['/', '\\']).next().unwrap().to_string()));
+    let path = dir.join("cut.dxf").to_string_lossy().to_string();
+    s.execute("document.exportDxf", &json!({"path": path, "dxfPreset": "cnc", "binary": true})).unwrap();
+    assert!(is_binary(&std::fs::read(&path).unwrap()));
+    let r = s.execute("document.open", &json!({"path": path})).unwrap();
+    assert_eq!(r["format"], "dxf");
+    let mut paths = 0;
+    s.doc().unwrap().doc.walk(|n| paths += usize::from(n.children().is_none()));
+    assert_eq!(paths, 2, "the outlines of both rectangles");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -137,12 +132,14 @@ fn bad_dxf_options_are_refused() {
         json!({"rasterFormat": "gif"}),
         json!({"preserve": "both"}),
         json!({"alterPaths": "yes"}),
+        json!({"includeImages": "no"}),
+        json!({"includeHatches": 0}),
+        json!({"groupBlocks": "yes"}),
+        json!({"binary": "yes"}),
     ] {
         let e = s.execute("document.exportDxf", &p).unwrap_err().to_string();
         assert!(e.contains("DXF"), "{p}: {e}");
     }
-    // Export for Screens writes images, SVG and PDF only.
-    assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "dxf"}]})).is_err());
 }
 
 #[test]
@@ -159,9 +156,13 @@ fn formats_list_dxf_and_what_can_not_be_written() {
         "scaleLineweights",
         "colors",
         "rasterFormat",
+        "includeImages",
+        "includeHatches",
         "preserve",
         "alterPaths",
         "outlineText",
+        "groupBlocks",
+        "binary",
         "selectedOnly",
         "useArtboards",
     ] {
@@ -169,26 +170,5 @@ fn formats_list_dxf_and_what_can_not_be_written() {
     }
     assert!(r["writable"].as_array().unwrap().contains(&json!("dxf")));
     let unsupported: Vec<&str> = r["unsupported"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
-    assert_eq!(unsupported, ["dwg", "pict"]);
-}
-
-#[test]
-fn dwg_and_pict_say_what_to_use_instead() {
-    let mut s = two_boards();
-    for p in [json!({"format": "dwg"}), json!({"path": "/tmp/plan.DWG"})] {
-        let e = s.execute("document.export", &p).unwrap_err().to_string();
-        assert!(e.contains("DWG is not available") && e.contains("DXF"), "{p}: {e}");
-    }
-    let e = s.execute("document.export", &json!({"format": "pict"})).unwrap_err().to_string();
-    assert!(e.contains("PICT is a retired format"), "{e}");
-    let e = s
-        .execute("document.open", &json!({"name": "old.pct", "dataBase64": vectorz_format::base64_encode(&[0u8; 600])}))
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("old.pct") && e.contains("PICT"), "{e}");
-    let e = s
-        .execute("document.open", &json!({"name": "site.dwg", "dataBase64": vectorz_format::base64_encode(b"AC1032\0\0")}))
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("DWG is not available"), "{e}");
+    assert_eq!(unsupported, ["pmd"]);
 }

@@ -4,6 +4,9 @@
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
+use common::TempFolder;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use vectorz_doc::Document;
@@ -33,7 +36,20 @@ fn call(s: &mut Server, name: &str, args: Value) -> Value {
 fn document(s: &mut Server) -> Document {
     let v = rpc(s, 2, "resources/read", json!({"uri": "vectorz://document/json"}));
     let text = v["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{v}"));
-    serde_json::from_str(text).expect("document JSON")
+    // The resource uses native file order.
+    paths_on_top(serde_json::from_str(text).expect("document JSON"))
+}
+
+/// `doc` with each clipping path on top of its clip's art. A command can leave one under the art in
+/// an open document, where the resource does not tell, so documents are compared in this order.
+fn paths_on_top(mut doc: Document) -> Document {
+    vectorz_format::put_clipping_paths(&mut doc, vectorz_doc::ClippingPathAt::Top);
+    doc
+}
+
+/// The active document of `s` as [`document`] gives the server's.
+fn local_document(s: &vectorz_engine::Session) -> Document {
+    paths_on_top(Document::clone(&s.doc().unwrap().doc))
 }
 
 fn doc_uri_json(s: &mut Server) -> String {
@@ -98,7 +114,7 @@ fn tool_definitions_are_valid() {
 
 #[test]
 fn every_tool_survives_empty_and_junk_arguments() {
-    let dir = vectorz_testkit::temp_dir("mcp-junk");
+    let dir = TempFolder::new("mcp-junk");
     let safe = dir.join("junk.vectorz").to_string_lossy().to_string();
     let mut failures = vec![];
     for t in tool_definitions() {
@@ -159,6 +175,35 @@ fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+#[test]
+fn clipping_resource_matches_local_state_after_offset_and_new_art() {
+    use vectorz_testkit::strategies::Op;
+    let ops = [
+        Op::Rect(0.0, 0.0, 97.34728259463317, 16.989273513832785),
+        Op::Offset(0.0),
+        Op::Rect(0.0, 0.0, 1.0, 1.0),
+        Op::Batch(vec![Op::SelectSet(vec![3, 7])]),
+        Op::Clip,
+        Op::Rect(0.0, 0.0, 1.0, 92.37248073003221),
+    ];
+    let mut srv = server();
+    let mut local = vectorz_engine::Session::new();
+    let remote = document(&mut srv);
+    vectorz_testkit::fixtures::exec(&mut local, "file.new", json!({"width":612,"height":792,"created":remote.metadata.created}));
+    for op in ops {
+        let (id, params) = op.command(&local);
+        let ok = local.execute(&id, &params).is_ok();
+        let reply = call(&mut srv, "run_command", json!({"command":id,"params":params}));
+        assert_eq!(ok, reply["result"]["isError"] != json!(true));
+    }
+    let (remote, local) = (doc_json(&document(&mut srv)), doc_json(&local_document(&local)));
+    assert!(
+        vectorz_testkit::invariants::json_approx_eq(&remote, &local, 1e-12),
+        "{}",
+        vectorz_testkit::invariants::first_diff(&local, &remote, "$")
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
@@ -169,11 +214,11 @@ proptest! {
         tail in junk_tail(),
         tool in prop::sample::select(vec!["open_file", "save_file", "export", "screenshot"]),
     ) {
-        let base = vectorz_testkit::temp_dir("mcp-confined");
+        let base = TempFolder::new("mcp-confined");
         let root = base.join("a/b/c/root");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(base.join("outside")).unwrap();
-        let roots = vectorz_engine::file_access::AutomationRoots::new(Some(root.as_path()), Some(root.as_path())).unwrap();
+        let roots = vectorz_engine::file_access::AutomationRoots::new(&[root.as_path()], &[root.as_path()]).unwrap();
         let mut s = Server::new(Box::new(Headless::with_document().with_automation_roots(roots)));
         let path = format!("{}{}{tail}", root.display(), std::path::MAIN_SEPARATOR);
         let r = catch_quiet(|| call(&mut s, tool, json!({"path": path})));
@@ -290,8 +335,16 @@ fn resources_are_json() {
     let list = rpc(&mut s, 2, "resources/list", json!({}));
     for r in list["result"]["resources"].as_array().unwrap() {
         let v = rpc(&mut s, 3, "resources/read", json!({"uri": r["uri"]}));
-        let text = v["result"]["contents"][0]["text"].as_str().unwrap();
-        serde_json::from_str::<Value>(text).unwrap();
+        let content = &v["result"]["contents"][0];
+        assert_eq!(content["mimeType"], r["mimeType"], "{}", r["uri"]);
+        assert_eq!(content["uri"], r["uri"]);
+        let text = content["text"].as_str().unwrap();
+        if r["mimeType"] == "application/json" {
+            serde_json::from_str::<Value>(text).unwrap();
+        } else {
+            assert_eq!(r["mimeType"], "text/markdown; charset=utf-8", "{}", r["uri"]);
+            assert!(text.starts_with("# ") && text.ends_with('\n'), "{}", r["uri"]);
+        }
     }
 }
 
@@ -561,7 +614,7 @@ proptest! {
         let mut local = vectorz_engine::Session::new();
         let created = &d_remote["metadata"]["created"];
         vectorz_testkit::fixtures::exec(&mut local, "file.new", json!({"width": 612, "height": 792, "created": created}));
-        let d_local = doc_json(&local.doc().unwrap().doc);
+        let d_local = doc_json(&local_document(&local));
         prop_assume!(d_remote == d_local);
         for op in &ops {
             let (id, params) = op.command(&local);
@@ -572,7 +625,7 @@ proptest! {
         }
         let got = document(&mut srv);
         check_document(&got).map_err(TestCaseError::fail)?;
-        { let (g, l) = (doc_json(&got), doc_json(&local.doc().unwrap().doc)); // 1e-12: JSON text round trips aren't bit-exact (serde_json without float_roundtrip; see
+        { let (g, l) = (doc_json(&got), doc_json(&local_document(&local))); // 1e-12: JSON text round trips aren't bit-exact (serde_json without float_roundtrip; see
         // crates/format/tests/prop_format.rs::bug_f64_bit_exact_roundtrip).
         prop_assert!(vectorz_testkit::invariants::json_approx_eq(&g, &l, 1e-12), "MCP and local sessions diverged: {}", vectorz_testkit::invariants::first_diff(&l, &g, "$")); }
     }
@@ -666,6 +719,7 @@ proptest! {
             .filter(|v| v.get("method").is_none())
             .map(|v| v["id"].as_u64().unwrap())
             .collect();
+        // test-lint: allow all-unguarded steps of cancels alone ask for no answer, and one answer is in order
         prop_assert!(ids.windows(2).all(|w| w[0] < w[1]), "answered once each, in request order: {:?}", ids);
         for id in &asked {
             if !cancelled.contains(id) {

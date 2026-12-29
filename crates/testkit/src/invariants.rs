@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use vectorz_doc::{Document, NodeKind};
+use vectorz_doc::{Document, Node, NodeKind};
 use vectorz_engine::Session;
 
 /// Serialize a document to JSON (the canonical form for equality checks).
@@ -11,19 +11,31 @@ pub fn doc_json(doc: &Document) -> Value {
     serde_json::to_value(doc).expect("document serializes")
 }
 
-/// Tree invariants: ids unique, `node_count` equals the number of walked nodes, `next_id` above
+/// Tree invariants: ids unique, `node_count` equals the number of walked nodes other than ruler
+/// guides, ruler guides only at the top of a layer, `next_id` above
 /// every id, top level made of layers, layers only at the top or inside layers, clip groups have
-/// a first child, compound children are paths.
+/// a first child, compound children are paths, no image holds its own pixels (the document keeps
+/// them).
 pub fn check_document(doc: &Document) -> Result<(), String> {
     let mut seen = HashSet::new();
     let mut walked = 0usize;
     let mut max = 0u64;
     let mut err = None;
     doc.walk(|n| {
-        walked += 1;
+        // `node_count` counts objects: ruler guides are left out of it.
+        walked += usize::from(!n.is_ruler_guide());
         max = max.max(n.id.0);
         if !seen.insert(n.id) && err.is_none() {
             err = Some(format!("duplicate id {}", n.id));
+        }
+        let guides = n.children().map_or(0, |ch| ch.iter().filter(|c| c.is_ruler_guide()).count());
+        if guides > 0 && err.is_none() {
+            let ch = n.children().map(Vec::as_slice).unwrap_or_default();
+            if !n.is_layer() {
+                err = Some(format!("{} holds a ruler guide but is not a layer", n.id));
+            } else if ch.len() - Node::guide_run_start(ch) != guides {
+                err = Some(format!("layer {} has a ruler guide below its art", n.id));
+            }
         }
         match &n.kind {
             NodeKind::Group { children, .. } if children.iter().any(|c| c.is_layer()) && err.is_none() => {
@@ -31,6 +43,9 @@ pub fn check_document(doc: &Document) -> Result<(), String> {
             }
             NodeKind::Compound { children, .. } if children.iter().any(|c| !matches!(c.kind, NodeKind::Path { .. })) && err.is_none() => {
                 err = Some(format!("compound {} has a non-path child", n.id));
+            }
+            NodeKind::Image(im) if im.pixels.is_some() && err.is_none() => {
+                err = Some(format!("image {} holds its own pixels", n.id));
             }
             _ => {}
         }
@@ -89,7 +104,9 @@ pub fn check_session(s: &Session) -> Result<(), String> {
 }
 
 /// `.vectorz` save → load → the JSON of the document and of what loaded, without `images`: a
-/// save keeps only the images in use, which must come back byte for byte.
+/// save keeps only the images in use, which must come back byte for byte. The document is compared
+/// as opening it puts it: each clipping path on top of its clip's art, marked, and the overrides in
+/// stored brushes naming their objects in that order ([`vectorz_format::put_clipping_paths`]).
 fn native_roundtrip(doc: &Document) -> Result<(Value, Value), String> {
     let bytes = vectorz_format::save(doc, false);
     let back = vectorz_format::load(&bytes).map_err(|e| format!("load: {e}"))?;
@@ -119,7 +136,9 @@ fn native_roundtrip(doc: &Document) -> Result<(Value, Value), String> {
         }
         v
     };
-    Ok((strip(doc_json(doc)), strip(doc_json(&back))))
+    let mut opened = doc.clone();
+    vectorz_format::put_clipping_paths(&mut opened, vectorz_doc::ClippingPathAt::Top);
+    Ok((strip(doc_json(&opened)), strip(doc_json(&back))))
 }
 
 /// `.vectorz` save → load must reproduce the document (numbers compared to 1e-12 relative —

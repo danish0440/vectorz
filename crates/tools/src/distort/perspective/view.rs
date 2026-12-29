@@ -2,8 +2,8 @@
 //! gridlines), the gridline colours and opacity, and Show Rulers (a ruler up the vertical line
 //! where the planes meet, in Define Grid's real-world units).
 
+use craft_geom::{Point, Rect, Vec2};
 use vectorz_doc::Unit;
-use vectorz_geom::{Point, Rect, Vec2};
 
 use super::{PerspectiveGrid, Plane};
 use crate::Overlay;
@@ -25,6 +25,42 @@ impl PerspectiveGrid {
     /// Plane coordinates `q` on the nearest gridlines within a quarter cell (each axis).
     pub fn snap_plane(&self, q: Point) -> Point {
         Point::new(self.gridline_near(q.x).unwrap_or(q.x), self.gridline_near(q.y).unwrap_or(q.y))
+    }
+
+    /// The opposite corners `a` and `c` of drawn art (plane coordinates), each on the nearest
+    /// gridlines as [`Self::snap_plane`] puts it. On an axis where one gridline is nearest to both,
+    /// the closer corner lands on it and the other moves as far the same way, so art smaller
+    /// than the snap's reach keeps its size there instead of being flattened to nothing.
+    pub fn snap_corners(&self, a: Point, c: Point) -> [Point; 2] {
+        let (x, y) = (self.snap_extent(a.x, c.x), self.snap_extent(a.y, c.y));
+        [Point::new(x[0], y[0]), Point::new(x[1], y[1])]
+    }
+
+    /// The ends `a` and `c` of a straight run (plane coordinates), each on the nearest gridlines.
+    /// As in [`Self::snap_corners`], the run keeps its extent on its longer axis if both ends
+    /// would land on the same gridline of that axis.
+    pub fn snap_run(&self, a: Point, c: Point) -> [Point; 2] {
+        let (p, q) = (self.snap_plane(a), self.snap_plane(c));
+        let [kp, kq] = self.snap_corners(a, c);
+        if (c.x - a.x).abs() >= (c.y - a.y).abs() {
+            [Point::new(kp.x, p.y), Point::new(kq.x, q.y)]
+        } else {
+            [Point::new(p.x, kp.y), Point::new(q.x, kq.y)]
+        }
+    }
+
+    /// One axis of [`Self::snap_corners`].
+    fn snap_extent(&self, a: f64, c: f64) -> [f64; 2] {
+        match (self.gridline_near(a), self.gridline_near(c)) {
+            (Some(l), Some(m)) if l == m => {
+                if (a - l).abs() <= (c - l).abs() {
+                    [l, l + (c - a)]
+                } else {
+                    [l + (a - c), l]
+                }
+            }
+            (l, m) => [l.unwrap_or(a), m.unwrap_or(c)],
+        }
     }
 
     /// A plane-space move `d` of art spanning `b` (plane coordinates) adjusted so the edge nearer
@@ -121,6 +157,36 @@ mod tests {
         assert_eq!(g.snap_offset(b, Vec2::new(27.0, 30.0)), Vec2::new(26.0, 30.0));
         assert_eq!(g.snap_offset(b, Vec2::new(30.0, 0.0)), Vec2::new(30.0, 0.0), "an edge on a line stays");
         assert_eq!(g.snap_offset(b, Vec2::new(18.0, 0.0)), Vec2::new(18.0, 0.0), "nothing within reach");
+    }
+
+    /// Corners by the same gridline keep their distance, with the closer one on it, whichever comes
+    /// first; corners by different ones, or with one out of reach, snap one by one.
+    #[test]
+    fn corners_by_one_gridline_keep_their_distance() {
+        let g = grid();
+        assert_eq!(g.snap_corners(Point::new(38.0, 63.0), Point::new(43.0, 56.0)), [Point::new(40.0, 60.0), Point::new(45.0, 53.0)]);
+        assert_eq!(g.snap_corners(Point::new(43.0, 56.0), Point::new(38.0, 63.0)), [Point::new(45.0, 53.0), Point::new(40.0, 60.0)]);
+        assert_eq!(g.snap_corners(Point::new(38.0, 50.0), Point::new(62.0, 63.0)), [Point::new(40.0, 50.0), Point::new(60.0, 60.0)]);
+    }
+
+    /// A straight run may land along a gridline, but keeps the longer of its two extents when one
+    /// gridline of that axis is nearest to both ends.
+    #[test]
+    fn a_straight_run_keeps_its_longer_extent() {
+        let g = grid();
+        assert_eq!(g.snap_run(Point::new(38.0, 63.0), Point::new(43.0, 61.0)), [Point::new(40.0, 60.0), Point::new(45.0, 60.0)]);
+        assert_eq!(g.snap_run(Point::new(39.0, 63.0), Point::new(41.0, 56.0)), [Point::new(40.0, 60.0), Point::new(40.0, 53.0)]);
+        assert_eq!(g.snap_run(Point::new(38.0, 61.0), Point::new(82.0, 63.0)), [Point::new(40.0, 60.0), Point::new(80.0, 60.0)]);
+    }
+
+    #[test]
+    fn a_tiny_stored_grid_draws_a_bounded_number_of_lines() {
+        // A stored grid can carry extreme values: the loop bound must not depend on a fixed
+        // tolerance swallowing the whole domain.
+        let g = PerspectiveGrid { cell: 1e-18, extent: 1e-18, height: 1e-18, ..PerspectiveGrid::normal(2, Rect::new(0.0, 0.0, 800.0, 600.0)) };
+        for pl in Plane::ALL {
+            assert!(g.lines(pl).len() <= 121 + 121, "at most 121 lines a way on {pl:?}");
+        }
     }
 
     #[test]
