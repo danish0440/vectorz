@@ -1,0 +1,56 @@
+[package]
+name = "vectorz-text-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorZ readers of plain text, RTF and Word files as area type"
+
+[lints]
+workspace = true
+
+[features]
+# The counter that vectorz-engine's own tests read. Only dev-dependencies turn it on.
+test-access = []
+
+[dependencies]
+# The compound file that holds a Word 97-2003 document.
+craft-cfb = { workspace = true }
+# The code pages of an RTF file's 8-bit text, and Mac Roman text.
+craft-codepage = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-rtf = { workspace = true }
+# The XML parts of a Word document.
+craft-xml = { workspace = true }
+vectorz-color = { workspace = true }
+vectorz-doc = { workspace = true }
+vectorz-engine-art = { workspace = true }
+vectorz-engine-base = { workspace = true }
+# The images in a Word document.
+vectorz-import = { workspace = true }
+vectorz-metafile = { workspace = true }
+vectorz-svg = { workspace = true }
+vectorz-text = { workspace = true }
+vectorz-zip = { workspace = true }
+# The Text Import Options character sets other than Unicode and ANSI.
+encoding_rs = { workspace = true }
+flate2 = { workspace = true }
+
+[dev-dependencies]
+# Compound files for the reader tests.
+cfb = "0.15"
+# Files on disk for the reader tests.
+tempfile = "3"
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorz-doc = { workspace = true, features = ["image-room"] }
+vectorz-engine-art = { workspace = true, features = ["test-counts"] }
+vectorz-import = { workspace = true, features = ["test-access"] }
+vectorz-text-import = { path = ".", features = ["test-access"] }
+# The tests lay out list markers.
+vectorz-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+vectorz-zip = { workspace = true, features = ["test-access"] }
+
+# The files of other crates that this crate's tests compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/engine/src/tests/support/textimport"]

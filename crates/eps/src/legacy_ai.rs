@@ -3,19 +3,20 @@
 //! PDF-compatible `.ai` without Illustrator's undocumented editing data opens in them as one
 //! clipped group per page).
 //!
-//! The format is the one the published specification documents, and only that: Adobe Illustrator
-//! File Format Specification, version 7.0 (23 February 1998), listed by PRONOM at
+//! The writer follows the published Adobe Illustrator File Format Specification, version 7.0
+//! (23 February 1998), listed by PRONOM at
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423 (its specification link:
-//! http://mercator.elte.hu/~saman/hu/okt/AI7FileFormat.pdf). Section numbers below are its. This
-//! writer emits:
+//! http://mercator.elte.hu/~saman/hu/okt/AI7FileFormat.pdf). The specification swaps the meanings
+//! of `TV` and `Tv` compared with the files. The writer uses the operators as the files do.
+//! Section numbers below are from the specification. This writer emits:
 //!
 //! - Header comments (§2.1): `%%BoundingBox` (the one it requires), `%%CreationDate: (date)
 //!   (time)`, custom (spot) colours, `%AI5_FileFormat 3` (version 7.0, Table 2), the artboard as
 //!   `%AI5_ArtSize` and an empty `%AI3_TemplateBox` at its centre, which puts the ruler origin at
 //!   its bottom-left corner (§2.2), `%AI5_NumLayers`.
 //! - Setup (§3): `n Bn`, then each gradient: `%AI5_BeginGradient: (name)`, `(name) type n Bd`,
-//!   `[`, its stops last first (`colorSpec colorStyle midPoint rampPoint %_Bs`), `BD`,
-//!   `%AI5_EndGradient`.
+//!   `[`, its stops (`colorSpec colorStyle midPoint rampPoint %_Bs`), listed from the last for a
+//!   linear gradient and listed from the first for a radial one, `BD`, `%AI5_EndGradient`.
 //! - Layers (§9): `%AI5_BeginLayer`, `visible preview enabled printing dimmed 0 colorIndex r g b
 //!   Lb`, `(name) Ln`, the art, `LB`, `%AI5_EndLayer--`.
 //! - Groups `u` … `U`, clipping groups `q` … `Q` with the clipping path painted `h W n` (§5.6),
@@ -24,7 +25,8 @@
 //!   corner), painted `N n F f S s B b` (lower case closes first); guides `(N) *` before and after
 //!   the path (§6); fill rule `XR`; overprint `O`/`R`; stroke `w J j M d`.
 //! - Colours (§5.4): `g`/`G` (grey), `k`/`K` (CMYK), `Xa`/`XA` (`r g b`), `x`/`X` (a spot colour
-//!   at a tint). Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
+//!   at a tint), `Xx`/`XX` (one that an RGB document writes in RGB, `r g b (name) tint 1`).
+//!   Gradient fills (§3.5.3): the path, `Bb`, a radial's highlight `x y angle fraction
 //!   Bh` (`0 0 0 0 Bh` at the center, §3.5.5, §3.5.6), `1 (name) x y angle length 1 0 0 1 0 0 Bg`,
 //!   `f` (or `F`), and `0 BB`, or `2 BB` (`1 BB` open) to stroke it too.
 //! - Images (§8.1, §8.4): `%AI5_File:`, `%AI5_BeginRaster`,
@@ -33,24 +35,51 @@
 //! - Type (§15): point type, area type and type on a path as text objects, `type To`, `a b c d tx
 //!   ty startPt Tp` (the text matrix; the frame or path in art space between it and `TP`), each
 //!   run's paint style, `Tr` (fill, stroke, both or neither), `/_font size ascent descent Tf`,
-//!   `Ts Tz Tt TA Tl Ta Ti` and its characters `(…) Tx` (`\r` ends a paragraph), `TO`. Only the
+//!   `Ts Tz Tt TA Tl Ta Ti` and its characters `(…) Tx` (`\r` ends a paragraph), with manual
+//!   kerning as `0 value Tk` after each character that has it and before a paragraph's first
+//!   character that has space before it (§15.4.6.1) and soft hyphens as `T+` (§15.4.10.1), `TO`. Standard
+//!   Vertical Roman Alignment is written as `0 TV` where it turns on and `1 TV` where it turns off.
+//!   A text object with the mark on some characters also writes `1 TV` before characters without it
+//!   that come first.
+//!   Tate-chu-yoko in horizontal type is written as a Kumi block recorded for later use, `1 TY` …
+//!   `0 TY` (§15.3.4). A file whose type has neither mark has neither operator.
+//!   A paragraph's Force burasagari (binding punctuation)
+//!   and Kurikaeshi Moji Shori (the repeat character) are written as `0` to `3 Tg` (§15.3.4) where
+//!   they change, and not for a file whose type has neither. A paragraph's letter spacing (`TC`) and
+//!   word spacing (`TW`, §15.4.7.1), Roman Hanging Punctuation (`Tq`, §15.3.2), hyphenation (`Th`) and
+//!   tab stops (`Xb`, `Xe`, `XB`, §22.6), and the language of characters (`%_ languageID XL`, §13), are
+//!   written where they change too. Only the
 //!   revisable form is written: readers lay the type out again (§15.1). Fonts are named by their
 //!   PostScript names in `%%DocumentFonts` and `%%IncludeFont` (§3.1) and re-encoded to
 //!   Windows-1252 (`TE`, then `%AI3_BeginEncoding: _name name`, `TZ`, §3.3), the 8-bit encoding
-//!   strings are in.
+//!   strings are in. A run with a character outside Windows-1252 is set in the font's Japanese form,
+//!   `name-83pv-RKSJ-H` (§15.4.12), with its strings in that encoding
+//!   (<https://github.com/adobe-type-tools/cmap-resources>); a character that encoding lacks and
+//!   Windows-1252 has (é, €) is set in the font's Windows-1252 form.
+//! - Graphs (§17): a graph whose records VectorZ's reader reads back as the same graph
+//!   (`crate::ai_graph`) as `%_Gs`, its functional records, its group with each series' group
+//!   followed by `%_2 column 0 0 Go`, and `%_GS`. The column and marker designs it uses are pattern
+//!   definitions in the setup (§3.4), `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury [`,
+//!   `(colors) @ (path) &` for each object, `] E`, `%AI3_EndPattern`. When the definitions would take
+//!   the file past the objects the reader reads, the graphs with designs are written as their art.
 //!
 //! The format has one artboard, no transparency, sublayers, object names, hidden objects (only
 //! layers hide), live effects, symbols or appearances with several fills and strokes. Callers write
-//! one file per artboard and expand appearances first; what is left is written as the format can
-//! hold it, each loss a warning: transparent objects are written opaque, sublayers become groups,
-//! live objects and symbols their art, strokes a plain line can't draw their outlines, pattern
-//! fills their tiles clipped to the shape, freeform gradients their average colour, elliptical
-//! radial gradients circular (the gradient matrix is relative to a canvas the specification
-//! doesn't size), transparent image pixels over white. Hidden objects go to a hidden layer of
+//! one file per artboard and expand appearances first. The writer applies the live geometry effects
+//! and color adjustments that are left, in the art of symbols and live objects too, but not in that
+//! of placed documents and pattern tiles. The rest is written as the format can hold it, each loss a
+//! warning: transparent objects are written opaque, sublayers become groups,
+//! live objects and symbols their art, other graphs their art, brushed strokes a group of their
+//! brush's art, other strokes a plain line can't draw their outlines, pattern fills their tiles
+//! clipped to the shape, freeform gradients their average color, elliptical radial gradients
+//! circular (the gradient matrix is relative to a canvas the specification doesn't size),
+//! transparent image pixels over white. Hidden objects go to a hidden layer of
 //! their own above their layer, are left out or show, as [`HiddenObjects`] says (in a hidden
-//! layer they stay where they are). Type that 8-bit text can't hold (characters outside
-//! Windows-1252, vertical type, inline graphics, gradient or pattern fills) is written as its
-//! outlines, and all type with [`LegacyAiOptions::outline_text`]. Layer, spot color and gradient
+//! layer they stay where they are). Type that text strings can't hold (characters outside
+//! Windows-1252 and the Japanese encoding, Japanese characters in a font without kana or without their glyphs,
+//! vertical type, ruby, inline graphics, gradient or pattern fills) is written as its
+//! outlines, and so is type with rotated characters (a text object has no character rotation), and
+//! all type with [`LegacyAiOptions::outline_text`]. Layer, spot color and gradient
 //! names and the title are written in Windows-1252 too, and a character outside it is written as
 //! `?`. Two spot colors or two gradients whose names become the same that way are numbered (`? 2`).
 //!
@@ -58,19 +87,35 @@
 //! meaning in PostScript, so the file also prints and previews as a PostScript program (its
 //! gradients flat, without its type, which apps that read the format draw).
 
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2};
 use vectorz_color::cms::Cms;
-use vectorz_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorz_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint, Swatch};
 use vectorz_doc::{
-    AppearanceItem, AreaOptions, CharPosition, CharStyle, Document, FillLayer, ImageObject, Justify, LAYER_COLORS, LayerColor, LineCap, LineJoin,
-    Node, NodeKind, ParaDirection, ParaStyle, PathEffect, StrokeLayer, TextKind, TextObject,
+    Appearance, AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob,
+    LeadingModel, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, Symbol, SymbolBoxes, TextKind, TextObject,
+    TextRun,
 };
 use vectorz_effects::stroke;
-use vectorz_geom::{Affine, AnchorKind, BezPath, FillRule, PathData, Point, Rect, Shape, SubPath, Vec2};
 
-use crate::{latin, ps};
+use crate::import::{JAPANESE, japanese_code, with_selectors};
+use crate::{ai_ops, latin, ps};
+
+mod encoding;
+mod prolog;
+mod writer;
+
+pub(crate) use encoding::font_line;
+use encoding::{gradient_def, latin_string};
+#[cfg(test)]
+use encoding::{rotated, writable};
+use prolog::{PROLOG, PS_HEADER, fonts};
+use vectorz_eps_read::legacy_ai::PROCSET;
+use writer::Writer;
 
 /// How deep symbols and live objects may nest in one another (deeper art is left out). Groups and
 /// layers need no limit of their own: a document is never deeper than
@@ -82,8 +127,11 @@ const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 const HEX_LINE: usize = 60;
 
 pub const SUBLAYERS: &str = "sublayers are written as groups in their top-level layer (legacy .ai files have no sublayers)";
-pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1, vertical type, inline graphics, gradient or pattern fills) is written as outlines";
-pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, small caps, superscript and subscript, character rotation, OpenType features, Variable Font settings, area type options, type on a path effects, space after paragraphs, tabs) are left out";
+pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1 and its Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
+pub const ROTATED_TYPE: &str = "type with rotated characters is written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate characters)";
+pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tab leaders, decimal tabs aligned on a character other than a period, tab stops at the position of another, listed out of order, outside 0 to 100,000 pt or past 1,024 in a paragraph, a distance between default tab stops other than a half inch, glyph scaling, single word justification, hyphenation options other than the letters before and after a hyphen and the hyphen limit, word spacing, letter spacing and hyphenation values outside the ranges VectorZ sets, languages other than the format's twelve hyphenation languages, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics, mojikumi, kinsoku and Regular burasagari settings, and a repeated character that Kurikaeshi Moji Shori draws at the start of a threaded frame) are left out";
+pub const STORY_TABS: &str = "a text object whose paragraphs differ has more than 1,048,576 tab stops: the file has them all, but when it is opened, a paragraph whose tab stops would pass that limit has the default tab stops in place of all of its own";
+pub const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at (legacy .ai files don't have it)";
 pub const HIDDEN: &str = "hidden objects are left out (hidden layers are kept, hidden)";
 pub const HIDDEN_LAYER: &str = "hidden objects are moved to a hidden layer above their own (legacy .ai files can hide only layers)";
 pub const HIDDEN_SHOWN: &str = "hidden objects are written visible (legacy .ai files can hide only layers)";
@@ -94,11 +142,38 @@ pub const TITLE_AND_COLOR_NAMES: &str =
 pub const NAMES: &str = "object names are left out (legacy .ai files name only layers)";
 const PATTERNS: &str = "pattern fills are written as their tiles, clipped to the shape";
 const FREEFORM: &str = "freeform gradients are written as their average colour";
-const STROKES: &str =
-    "strokes a plain line can't draw (inside or outside the path, variable width, gradients, brushes, arrowheads) are written as filled outlines";
+const CONIC: &str = "conic gradients are written as solid wedges clipped to the shape (legacy .ai files have no conic gradient)";
+const DIAMOND: &str = "diamond gradients are written as four linear gradients clipped to the shape (legacy .ai files have no diamond gradient)";
+const SPREAD: &str = "gradients that repeat or reflect are written with their stops repeated across the shape (legacy .ai gradients only pad)";
+const SPREAD_CAPPED: &str = "gradients that repeat or reflect are written with at most 256 stops; they pad past those";
+const MIDPOINTS: &str = "Straight midpoints between a spot color and another ink, and those that would take a gradient past 256 stops, are written as midpoints, which legacy .ai files mix along a smooth curve";
+const HUE_STOPS: &str = "gradients mixed around the hue wheel are written in process colors, with the colors between their stops as stops of their own (at most 256; legacy .ai gradients mix their stops' colors directly)";
+const PERCEPTUAL_STOPS: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256; legacy .ai gradients mix their stops' colors directly)";
+const STOP_MIXES: &str = "gradient stops that mix a spot ink with process inks are written in process colors as they look, without their spot ink (a legacy .ai gradient stop holds a spot ink or a process color)";
+const MIXES_PAST_LIMIT: &str =
+    "gradients omit the stops that show spot inks printed over each other when adding all of them would exceed the 256-stop limit";
+/// Wedges a conic gradient is written as: one a degree.
+const CONIC_WEDGES: usize = 360;
+const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads, characters of stretched or sheared type) are written as filled outlines";
+const TYPE_STROKES: &str = "strokes on the characters of stretched or sheared type that are too complex or too thin to outline are written as thick in every direction, and, where they still can't be outlined, as plain lines of one color, centered on the characters' edges and solid if their dash pattern is too complex";
 const IMAGE_ALPHA: &str = "transparent image pixels are written over white";
-const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents and intertwines are written as their art";
-const UNREADABLE_IMAGE: &str = "an image that can't be decoded or is too large was left out";
+const IMAGE_INK: &str = "colorized images other than black-and-white masks are written in RGB, without their spot color or overprint";
+/// The warning for symbols and live objects written as their art. A caller that puts the art of a
+/// symbol in the document before writing it gives the warning itself.
+pub const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
+const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) that are not written as images, such as those on art in blends, envelopes and repeats, are left out";
+const TEMPLATE_BETWEEN: &str = "the effects, fills and strokes of a layer, group or symbol instance are left out where the art of a template layer in it can't be kept apart from its other art";
+const DEEP_DISTORTED: &str =
+    "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
+const OMITTED_SYMBOL: &str = "a symbol instance is left out because its sliced art exceeds the object limit";
+const DEEP_ART: &str = "art more than 8 deep in symbols and live objects is left out";
+const GRAPHS: &str = "graphs are written as their art, without their data or settings";
+const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients and patterns among them, are left out of the graph's records, where the drawn art keeps those it shows";
+const SERIES_PATTERNS: &str = "the patterns of graph series print in one color on PostScript devices";
+/// The warning for an image left out because it can't be decoded: the note raster exports give
+/// (`vectorz-engine`'s `rasterfx::undecoded_warning`).
+const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+const LARGE_IMAGE: &str = "an image that is empty or too large for legacy .ai was left out";
 const ELLIPTICAL: &str = "elliptical radial gradients are written circular";
 
 /// What to write in the header, and how to write what the format can't hold.
@@ -132,6 +207,119 @@ pub enum HiddenObjects {
 pub struct LegacyAiOutput {
     pub bytes: Vec<u8>,
     pub warnings: Vec<String>,
+    /// Notes on what the options asked for: hidden objects left out or written visible.
+    pub setting_notes: Vec<String>,
+}
+
+/// Whether image node `n` of `doc` is written as a 1-bit image mask in its colorize color
+/// (ImageMask 1, §8.1) that draws as the document does: it is colorized with a solid color and is
+/// not opaque ([`Node::colorize_opaque`]), its
+/// pixels take the color and are all black or white (or clear), it has no opacity mask turned on,
+/// and it has no more pixels than the writer writes. Such an image keeps its clear pixels in the file.
+pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
+    let NodeKind::Image(im) = &n.kind else { return false };
+    // The size from the file's header, before any pixels are decoded.
+    let fits =
+        |bytes: &[u8]| vectorz_doc::header_size(bytes).is_some_and(|(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS);
+    matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }))
+        && !n.colorize_opaque()
+        && !n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+        && doc
+            .image_blob(&doc.shown_image(n, im))
+            .is_some_and(|b| b.takes_colorize() && fits(&b.bytes) && b.coverage().is_some_and(|(_, _, c)| c.iter().all(|&v| v == 0 || v == 255)))
+}
+
+/// Can the whole selection go on the Windows clipboard as editable paths? Section 20 of
+/// [the v7 specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf#page=120)
+/// calls for a complete ASCII file. Unlike Save, Copy must not
+/// rasterize, expand, or drop part of the selection to make this optional format.
+pub fn can_copy_legacy_paths(nodes: &[Node], swatches: &[Swatch]) -> bool {
+    // Match Writer::ink: only a solid spot's name is written. A process Lab
+    // colour would become RGB, and Registration would lose its all-plates meaning.
+    fn keeps_ink(paint: &Paint, swatches: &[Swatch]) -> bool {
+        let Paint::Solid { color, swatch, .. } = paint else { return false };
+        if paint.is_registration() {
+            return false;
+        }
+        if let Some(name) = swatch
+            && let Some(sw) = swatches.iter().find(|sw| sw.name == *name)
+            && sw.spot
+            && sw.paint.color().is_some()
+        {
+            return name.chars().all(|c| latin::encode(c).is_some());
+        }
+        !matches!(color, Color::Lab { .. })
+    }
+
+    // Bound the extra work before allocating the file. A simple appearance writes
+    // each anchor once. Charge for the object's header and style too.
+    const MAX_ANCHORS: usize = 1 << 19;
+    fn supported(n: &Node, depth: usize, budget: &mut usize, swatches: &[Swatch]) -> bool {
+        let Some(left) = budget.checked_sub(4 + n.appearance.items.len()) else { return false };
+        *budget = left;
+        if depth > vectorz_doc::MAX_DEPTH
+            || !n.visible
+            || n.opacity != 1.0
+            || n.blend != BlendMode::Normal
+            || n.extras().mask.is_some()
+            || n.extras().graph.is_some()
+            || n.extras().perspective.is_some()
+            || n.extras().mounted_stroke_path.is_some()
+            || !n.appearance.effects.is_empty()
+        {
+            return false;
+        }
+        let mut pen = None;
+        let mut fill = false;
+        for item in n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
+            if item.opacity() != 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() || !keeps_ink(item.paint(), swatches) {
+                return false;
+            }
+            match item {
+                AppearanceItem::Fill(_) if pen.is_none() && !fill => fill = true,
+                AppearanceItem::Stroke(s) if pen.is_none() && s.width.is_finite() && s.width > 0.0 && encoding::direct_stroke(s) => pen = Some(s),
+                _ => return false,
+            }
+        }
+        let supported_geometry = match &n.kind {
+            NodeKind::Path { path, guide: false, .. } => {
+                let Some(left) = budget.checked_sub(path.anchor_count()) else { return false };
+                *budget = left;
+                !path.is_empty()
+                    && path
+                        .subpaths
+                        .iter()
+                        .all(|sp| sp.anchors.len() >= 2 && sp.anchors.iter().all(|a| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite()))
+            }
+            NodeKind::Compound { children, .. } => {
+                !children.is_empty() && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && supported(c, depth + 1, budget, swatches))
+            }
+            NodeKind::Group { children, clip: false } => {
+                !n.is_compound_shape()
+                    && !fill
+                    && pen.is_none()
+                    && !children.is_empty()
+                    && children.iter().all(|c| supported(c, depth + 1, budget, swatches))
+            }
+            _ => false,
+        };
+        // Check the whole stroke (including a compound path's members) only once
+        // its geometry has passed the budget. A plain line cannot encode a trim.
+        supported_geometry
+            && pen.is_none_or(|s| !stroke::trims_inner_lobes() || n.stroke_path().is_some_and(|path| !stroke::loses_inner_lobe(&path, s)))
+    }
+
+    let mut budget = MAX_ANCHORS;
+    // One layer encloses all the copied objects.
+    !nodes.is_empty() && nodes.iter().all(|n| supported(n, 2, &mut budget, swatches))
+}
+
+impl LegacyAiOutput {
+    /// Copy transfers paths, not their object names. A loss other than names disqualifies
+    /// the entire alternate format. Leave the other clipboard formats intact.
+    pub fn into_clipboard_paths(self) -> Option<Vec<u8>> {
+        (self.setting_notes.is_empty() && self.warnings.iter().all(|w| w == NAMES) && self.bytes.is_ascii()).then_some(self.bytes)
+    }
 }
 
 /// Write `doc`'s first artboard and every layer (all its art, on the artboard or not) as a
@@ -139,16 +327,1470 @@ pub struct LegacyAiOutput {
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place
 /// the artboard by rounding the template box out to whole points put it too.
 pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
+    export_within(doc, o, crate::import::MAX_EDITING_OBJECTS)
+}
+
+/// [`export_legacy_ai`] for a reader that reads at most `max_objects` objects. It counts a graph
+/// design's definition among them, and the design it makes of it. When a file with definitions would hold
+/// more, the graphs drawn with designs are written as their art, so that the definitions take no room from
+/// the art. Reading the file back tells, for files long enough to hold that many.
+fn export_within(doc: &Document, o: &LegacyAiOptions, max_objects: usize) -> Result<LegacyAiOutput, String> {
+    let _profiles = vectorz_render::keep_cmyk_profiles();
+    let (out, fallback) = stroke::with_lobe_fallback(|| {
+        let (out, most) = export_legacy_ai_inner(doc, o, true)?;
+        let fits = || stroke::without_lobe_fallback(|| crate::import::designs_read_within(&out.bytes, max_objects));
+        if most <= max_objects || fits() {
+            return Ok::<_, String>(out);
+        }
+        Ok(export_legacy_ai_inner(doc, o, false)?.0)
+    });
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// The art of a document as [`bake_written`] prepares it for the file.
+#[derive(Default)]
+struct Prepared {
+    /// The document to write instead. `None` when there is nothing to apply.
+    doc: Option<Document>,
+    /// The art that the file holds loses effects, fills or strokes to a template layer
+    /// ([`TEMPLATE_BETWEEN`]).
+    appearance_lost: bool,
+    /// It loses hidden objects that the file would hold ([`HIDDEN`]), and hidden objects that it
+    /// leaves out, to an effect applied where they can't be kept apart.
+    hidden_lost: bool,
+    hidden_omitted: bool,
+}
+
+/// `doc` with the live geometry effects and color adjustments in the art that the file holds applied
+/// ([`vectorz_effects::bake_document_placing_symbols_by_layer`]), a distorted Repeater's among them,
+/// and with the resources of its placed documents' art. Baking leaves template layers as they are, but
+/// the file holds their art, so they are baked as other layers.
+fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
+    // A hidden layer is written with the hidden objects in it, whatever `hidden` says.
+    let omits = |layer: &Node| hidden == HiddenObjects::Omit && layer.visible;
+    let mut prepared = doc.clone();
+    // The symbols whose hidden objects are written, and the symbol that each copy among them is of.
+    let (in_hidden, copies) = if hidden == HiddenObjects::Omit { split_symbols(doc, &mut prepared) } else { Default::default() };
+    let sampled = symbols_sampled(&prepared);
+    let unsampled = prepared.symbols.iter_mut().filter(|s| !sampled.contains(&s.name));
+    prepared.layers.iter_mut().chain(unsampled.map(|s| &mut s.art)).for_each(empty_masks);
+    let (sliced, used) = (sliced_symbols(&prepared), symbols_shown_by(&prepared, uses_members));
+    let overridden = overridden_symbols(&prepared);
+    let boxes = doc.symbol_boxes().quick();
+    let omits_symbol = |name: &str| hidden == HiddenObjects::Omit && !in_hidden.contains(name);
+    for symbol in &mut prepared.symbols {
+        // An instance draws its symbol's art also when the root of that art is hidden.
+        symbol.art = vectorz_doc::symbol_overrides::root_shown(&symbol.art);
+        if !used.contains(&symbol.name)
+            && !overridden.contains(&symbol.name)
+            && let Some(left) = unbaked_transparent_area(&symbol.art, true, &boxes).or_else(|| without_unwritten_bakes(&symbol.art, true, &boxes))
+        {
+            symbol.art = Arc::new(left);
+        }
+        if omits_symbol(&symbol.name) {
+            empty_hidden(&mut symbol.art, sliced.contains(&symbol.name).then_some(&boxes));
+        }
+    }
+    for layer in &mut prepared.layers {
+        if layer.opacity <= 0.0 && bakes(layer) {
+            if let NodeKind::Layer { children, .. } = &mut Arc::make_mut(layer).kind {
+                children.clear();
+            }
+        } else if let Some(left) = without_unwritten_bakes(layer, false, &boxes) {
+            *layer = Arc::new(left);
+        }
+        if omits(layer) {
+            empty_hidden(layer, None);
+        }
+    }
+    let sketched = Sketched::split(doc, &mut prepared, &copies, &omits_symbol);
+    let mut out = Prepared::default();
+    for omit in [false, true] {
+        let layers: Vec<&Arc<Node>> = prepared.layers.iter().filter(|l| omits(l) == omit).collect();
+        out.appearance_lost |= layers.iter().any(|l| loses_appearance(l, &sketched, false, omit, false));
+        let shown = symbols_shown(&prepared, layers, Some(omit));
+        for symbol in prepared.symbols.iter().filter(|s| shown.contains(&s.name)) {
+            let whole = sketched.overridden.contains(&symbol.name);
+            out.appearance_lost |= loses_appearance(&symbol.art, &sketched, whole, omit, false);
+            if (whole || sliced.contains(&symbol.name)) && loses_hidden(&symbol.art, &sketched, whole, omit) {
+                *(if omit { &mut out.hidden_omitted } else { &mut out.hidden_lost }) = true;
+            }
+        }
+    }
+    let named = prepared.clone();
+    let boxes = named.symbol_boxes();
+    let (mut symbols, mut layers) = (std::mem::take(&mut prepared.symbols), std::mem::take(&mut prepared.layers));
+    let mut templates = HashSet::new();
+    // The symbols whose art loses hidden objects.
+    let mut losing = HashSet::new();
+    let mut new_id = || prepared.alloc_id();
+    for symbol in &mut symbols {
+        let whole = sketched.overridden.contains(&symbol.name);
+        let omit = omits_symbol(&symbol.name) && !sketched.retains_hidden.contains(&symbol.name);
+        clear_templates(&mut symbol.art, &sketched, whole, LeftOut::from_file(omit), &mut HashSet::new(), &mut new_id);
+        if !whole && !sliced.contains(&symbol.name) && keep_hidden(&named, &mut symbol.art, &boxes, &mut HashSet::new(), &mut new_id, false) {
+            losing.insert(symbol.name.clone());
+        }
+    }
+    for layer in &mut layers {
+        clear_templates(layer, &sketched, false, LeftOut::from_file(omits(layer)), &mut templates, &mut new_id);
+        if keep_hidden(&named, layer, &boxes, &mut templates, &mut new_id, false) {
+            *(if omits(layer) { &mut out.hidden_omitted } else { &mut out.hidden_lost }) = true;
+        }
+    }
+    (prepared.symbols, prepared.layers) = (symbols, layers);
+    if !prepared.symbols.is_empty() {
+        for (omit, report) in [(false, &mut out.hidden_lost), (true, &mut out.hidden_omitted)] {
+            let mut roots: Vec<_> = prepared.layers.iter().filter(|l| omits(l) == omit).collect();
+            let shown = symbols_shown(&prepared, roots.clone(), Some(omit));
+            *report |= !losing.is_disjoint(&shown);
+            roots.extend(prepared.symbols.iter().filter(|s| shown.contains(&s.name)).map(|s| &s.art));
+            *report |= loses_hidden_symbol_art(&prepared, doc, roots, omit, false);
+        }
+    }
+    let written = |layer: &Node| {
+        let with_hidden = !omits(layer);
+        vectorz_effects::WrittenLayers { hidden: with_hidden, non_printing: true, hidden_objects: with_hidden, ..Default::default() }
+    };
+    for art in prepared.layers.iter_mut().chain(prepared.symbols.iter_mut().map(|s| &mut s.art)) {
+        name_template_sources_in(art, &named);
+    }
+    let baked = vectorz_effects::bake_document_placing_symbols_by_layer(&prepared, true, &written);
+    let Some(mut baked) = baked.or_else(|| out.appearance_lost.then(|| prepared.clone())) else { return out };
+    // The instances left as they are and those in pattern tiles show the art as it was.
+    for (i, symbol) in baked.symbols.iter_mut().enumerate() {
+        match doc.symbols.get(i) {
+            Some(was) => symbol.art = was.art.clone(),
+            None => show_symbols(&mut symbol.art, &copies, doc),
+        }
+    }
+    baked.symbols.retain(|s| !copies.contains_key(&s.name));
+    for (layer, was) in baked.layers.iter_mut().zip(&doc.layers) {
+        show_symbols(layer, &copies, doc);
+        // Some effects of a layer (Crop Marks) make a group of it, which stays in the layer.
+        if was.is_layer() && !layer.is_layer() {
+            let mut holder = Node::clone(was);
+            holder.appearance = Appearance::default().into();
+            if let NodeKind::Layer { children, clip, .. } = &mut holder.kind {
+                *children = vec![layer.clone()];
+                *clip = false;
+            }
+            *layer = Arc::new(holder);
+        }
+        restore_templates(layer, &templates);
+    }
+    out.doc = Some(baked);
+    out
+}
+
+/// Does the file hold `n`, when what `n` is in is written? `omit`: hidden objects are left out there.
+fn is_written(n: &Node, omit: bool) -> bool {
+    n.opacity > 0.0 && (n.visible || !omit)
+}
+
+/// The objects that contribute no art where the art beside template layers is told apart from them
+/// ([`add_runs`]). By default all of them do, as in a clipping path.
+#[derive(Clone, Copy, Default)]
+struct LeftOut {
+    /// Hidden objects.
+    hidden: bool,
+    /// Objects at 0% opacity.
+    clear: bool,
+}
+
+impl LeftOut {
+    /// What the file leaves out: objects at 0% opacity, and with `omit` hidden ones.
+    fn from_file(omit: bool) -> Self {
+        Self { hidden: omit, clear: true }
+    }
+
+    fn has(self, n: &Node) -> bool {
+        (self.hidden && !n.visible) || (self.clear && n.opacity <= 0.0)
+    }
+
+    /// These among the members of layer or group `n`. Crop Marks go around all of its members, and a
+    /// Pathfinder operation, Trap included, takes in those at 0% opacity.
+    fn in_members(self, n: &Node) -> Self {
+        Self { hidden: self.hidden && !vectorz_effects::has_crop_marks(n), clear: self.clear && !takes_in_clear(n) }
+    }
+}
+
+/// Does what `n` draws depend on objects in it at 0% opacity, as with Crop Marks and Pathfinder operations?
+fn takes_in_clear(n: &Node) -> bool {
+    vectorz_effects::has_crop_marks(n) || vectorz_effects::has_pathfinder(n)
+}
+
+/// Give each symbol of `doc` that both hidden and visible layers show a copy in `prepared`, which is
+/// `doc` still, for the hidden layers: only there are the hidden objects in its art written. The names
+/// of the symbols that then only hidden layers show, and by the name of each copy that of its symbol.
+fn split_symbols(doc: &Document, prepared: &mut Document) -> (HashSet<String>, HashMap<String, String>) {
+    let mut in_hidden = symbols_shown(doc, doc.layers.iter().filter(|l| !l.visible).collect(), None);
+    let in_visible = symbols_shown(doc, doc.layers.iter().filter(|l| l.visible).collect(), None);
+    let mut copies = HashMap::new();
+    for symbol in &doc.symbols {
+        let name = &symbol.name;
+        if !in_visible.contains(name) || !in_hidden.remove(name) {
+            continue;
+        }
+        let copy = prepared.unique_symbol_name(&format!("{name} in hidden layers"));
+        prepared.set_symbol_nine_slice(&copy, doc.symbol_nine_slice(name));
+        prepared.copy_symbol_natural_size(doc, name, &copy);
+        prepared.symbols.push(Symbol { name: copy.clone(), ..symbol.clone() });
+        copies.insert(name.clone(), copy);
+    }
+    in_hidden.extend(copies.values().cloned());
+    for layer in prepared.layers.iter_mut().filter(|l| !l.visible) {
+        show_symbols(layer, &copies, doc);
+    }
+    for symbol in prepared.symbols.iter_mut().filter(|s| in_hidden.contains(&s.name)) {
+        show_symbols(&mut symbol.art, &copies, doc);
+    }
+    (in_hidden, copies.into_iter().map(|(name, copy)| (copy, name)).collect())
+}
+
+/// The names of the symbols that `roots` show, including through other symbols. With `Some(omit)`,
+/// count only written objects outside clipping paths.
+fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<bool>) -> HashSet<String> {
+    /// Collect instance names, treating a symbol's root as visible.
+    fn instances<'a>(n: &'a Node, omit: Option<bool>, root_shown: bool, found: &mut Vec<&'a str>) {
+        if omit.is_some_and(|omit| n.opacity <= 0.0 || (omit && !root_shown && !n.visible)) {
+            return;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            found.push(symbol);
+        }
+        let source = omit.and_then(|_| source_child(n));
+        // A Repeater takes only the outline of a boundary that is type or an image, and draws no symbol in it.
+        let unused = match &n.kind {
+            NodeKind::Repeat(r) if omit.is_some() => {
+                r.boundary().filter(|b| !matches!(b.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).map(|b| b.id)
+            }
+            _ => None,
+        };
+        let drawn = n.children().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != source && unused != Some(c.id));
+        drawn.for_each(|(_, c)| instances(c, omit, false, found));
+    }
+    let mut shown = HashSet::new();
+    if roots.is_empty() {
+        return shown;
+    }
+    let mut by_name: HashMap<&str, Vec<&Arc<Node>>> = HashMap::new();
+    for symbol in &doc.symbols {
+        by_name.entry(symbol.name.as_str()).or_default().push(&symbol.art);
+    }
+    let mut left: Vec<_> = roots.into_iter().map(|art| (art, false)).collect();
+    while let Some((art, root_shown)) = left.pop() {
+        let mut found = vec![];
+        instances(art, omit, root_shown, &mut found);
+        for name in found {
+            if !shown.contains(name) {
+                shown.insert(name.to_owned());
+                if let Some(arts) = by_name.get(name) {
+                    left.extend(arts.iter().map(|&art| (art, true)));
+                }
+            }
+        }
+    }
+    shown
+}
+
+/// Make the instances in `n` of the symbols that `names` has show the symbols it gives for them. The
+/// sources of a Template Repeater keep the names by which they find their areas in `doc`.
+fn show_symbols(n: &mut Arc<Node>, names: &HashMap<String, String>, doc: &Document) {
+    let mut found = false;
+    n.walk(&mut |c| found |= matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains_key(symbol)));
+    if !found {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
+        && let Some(name) = names.get(symbol.as_str())
+    {
+        symbol.clone_from(name);
+    }
+    name_template_sources(n, doc);
+    for c in n.children_mut().into_iter().flatten() {
+        show_symbols(c, names, doc);
+    }
+}
+
+/// Give a Template Repeater's unnamed sources the names they match in `doc`.
+fn name_template_sources(n: &mut Node, doc: &Document) {
+    if let NodeKind::Repeat(r) = &mut n.kind
+        && r.template_layout()
+    {
+        let count = r.repeated().len();
+        for source in r.source.iter_mut().take(count) {
+            if let Some(name) = vectorz_doc::repeater_template::template_name_in(source, Some(doc))
+                && source.name.as_deref() != Some(name)
+            {
+                let name = name.to_owned();
+                Arc::make_mut(source).name = Some(name);
+            }
+        }
+    }
+}
+
+/// Name Template Repeater sources in this tree, keeping branches without Template Repeaters shared.
+fn name_template_sources_in(n: &mut Arc<Node>, doc: &Document) {
+    let mut found = false;
+    n.walk(&mut |c| found |= matches!(&c.kind, NodeKind::Repeat(r) if r.template_layout()));
+    if !found {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    name_template_sources(n, doc);
+    for c in n.children_mut().into_iter().flatten() {
+        name_template_sources_in(c, doc);
+    }
+}
+
+/// Can `clip` gain an outline when template cleanup removes a Pathfinder operation or compound
+/// shape, or when a symbol instance scales its geometry while its effects stay the same size?
+/// Template layers can be in a clipping group or layer, including in the symbols it contains.
+fn can_gain_outline(clip: &Node, scales: bool) -> bool {
+    fn has_scale_sensitive_effects(clip: &Node) -> bool {
+        match &clip.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                clip.appearance.effects.iter().any(|e| e.visible) || children.iter().any(|c| has_scale_sensitive_effects(c))
+            }
+            NodeKind::SymbolInstance { .. } | NodeKind::RulerGuide { .. } => false,
+            _ => vectorz_effects::needs_bake(clip),
+        }
+    }
+    if scales && has_scale_sensitive_effects(clip) {
+        return true;
+    }
+    let mut may_hold_template = false;
+    if matches!(clip.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+        clip.walk(&mut |c| may_hold_template |= c.is_template() || matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    }
+    may_hold_template
+}
+
+/// Can `n` use the outlines of members that clipping or opacity hides? Effects and live objects
+/// can use them, as can visible fills and strokes that paint a layer or group.
+fn uses_members(n: &Node) -> bool {
+    let effects = n.appearance.effects.iter().any(|e| e.visible);
+    match &n.kind {
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+            effects
+                || n.appearance.items.iter().any(vectorz_effects::paints)
+                || n.is_compound_shape()
+                || n.extras().shaper.is_some()
+                || n.extras().graph.is_some()
+        }
+        NodeKind::SymbolInstance { .. } => effects,
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
+        _ => false,
+    }
+}
+
+/// The names of the symbols of `doc` that an object for which `shows` is true shows.
+fn symbols_shown_by(doc: &Document, shows: fn(&Node) -> bool) -> HashSet<String> {
+    fn add<'a>(n: &'a Arc<Node>, shows: fn(&Node) -> bool, found: &mut Vec<&'a Arc<Node>>) {
+        if shows(n) {
+            found.push(n);
+        }
+        n.children().into_iter().flatten().for_each(|c| add(c, shows, found));
+    }
+    let mut found = vec![];
+    doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).for_each(|art| add(art, shows, &mut found));
+    symbols_shown(doc, found, None)
+}
+
+/// `n` with baking skipped for members that the writer leaves out.
+/// Members at 0% opacity keep their bounds and places. A clipping path without an outline
+/// supplies all the bounds of its group, so the clipped members can be removed if the path
+/// cannot gain an outline. Objects for which [`uses_members`] is true keep their members.
+/// `None` if unchanged.
+/// With `scales`, the art can be scaled by a symbol instance.
+fn without_unwritten_bakes(n: &Node, scales: bool, boxes: &SymbolBoxes) -> Option<Node> {
+    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
+    if uses_members(n) {
+        return None;
+    }
+    let mut changed: Option<Node> = None;
+    let clip_at = n.clipping_path_index();
+    let clip = n.clipping_path();
+    let members = children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at);
+    let hides = |clip: &Node| vectorz_effects::clip_outline(clip).is_none() && !can_gain_outline(clip, scales);
+    if clip.is_some_and(|clip| members.clone().any(|(_, c)| bakes(c)) && hides(clip)) {
+        if let Some(children) = changed.get_or_insert_with(|| n.clone()).children_mut() {
+            children.swap(0, clip_at.unwrap_or(0));
+            children.truncate(1);
+        }
+        return changed;
+    }
+    for (i, c) in members {
+        let left = unbaked_transparent_area(c, scales, boxes).or_else(|| without_unwritten_bakes(c, scales, boxes));
+        if let Some(left) = left
+            && let Some(slot) = changed.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = Arc::new(left);
+        }
+    }
+    changed
+}
+
+/// Replace transparent art that can bake with an unpainted area that preserves its bounds.
+fn unbaked_transparent_area(n: &Node, scales: bool, boxes: &SymbolBoxes) -> Option<Node> {
+    if !(n.opacity <= 0.0 && bakes(n)) {
+        return None;
+    }
+    let mut area = unpainted_area(n.id, n.geometric_bounds_with(boxes));
+    area.visible = n.visible;
+    if scales {
+        area.extras_mut().slicing_box = boxes.slicing_box(n);
+    }
+    Some(area)
+}
+
+/// Does baking apply effects or potentially place symbol art in `n`?
+fn bakes(n: &Node) -> bool {
+    let mut shows = false;
+    n.walk(&mut |c| shows |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    shows || vectorz_effects::needs_bake(n)
+}
+
+/// The names of the symbols of `doc` that a Vector Halftone effect samples, also those that only the
+/// opacity masks and pattern tiles of the objects it samples show. The effect applies the mask of its
+/// own object to the dots, so that mask does not count.
+fn symbols_sampled(doc: &Document) -> HashSet<String> {
+    use vectorz_doc::{pattern::uses_pattern, swatches::walk_with_masks};
+    let mut sampled = HashSet::new();
+    let mut tiled = HashSet::new();
+    let mut found: Vec<&Node> = vec![];
+    for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        art.walk(&mut |n| {
+            if vectorz_effects::addons::halftone::has_halftone(n) {
+                found.push(n);
+                n.children().into_iter().flatten().for_each(|c| walk_with_masks(c, &mut |c| found.push(c)));
+            }
+        });
+    }
+    while let Some(n) = found.pop() {
+        let mut arts: Vec<&Arc<Node>> = vec![];
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && sampled.insert(symbol.clone())
+        {
+            arts.extend(doc.symbols.iter().filter(|s| s.name == *symbol).map(|s| &s.art));
+        }
+        for def in doc.patterns.iter().filter(|p| uses_pattern(n, Some(&p.name))) {
+            if tiled.insert(def.name.as_str()) {
+                arts.extend(&def.art);
+            }
+        }
+        arts.into_iter().for_each(|art| walk_with_masks(art, &mut |c| found.push(c)));
+    }
+    sampled
+}
+
+/// Take the art out of the opacity masks in `n`, which the file does not hold, so that it takes nothing
+/// from what an export may generate and place. The masks stay, as the writer reports those that are on.
+/// Those in an object with a Vector Halftone effect keep their art, as the effect samples it.
+fn empty_masks(n: &mut Arc<Node>) {
+    let mut found = false;
+    n.walk(&mut |c| found |= c.extras().mask.is_some());
+    if !found {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if n.extras().mask.is_some()
+        && let Some(mask) = &mut n.extras_mut().mask
+    {
+        mask.art = Arc::new(Node::group(mask.art.id, vec![]));
+    }
+    if !vectorz_effects::addons::halftone::has_halftone(n) {
+        n.children_mut().into_iter().flatten().for_each(empty_masks);
+    }
+}
+
+/// Is `n` or an object in it a template layer, or an instance of one of the symbols `sketched`?
+fn holds_template(n: &Node, sketched: &Sketched) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| found |= c.is_template() || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if sketched.names.contains(symbol)));
+    found
+}
+
+/// The symbols whose boxes 9-slice guides cut: those with guides and those that they show.
+fn sliced_symbols(doc: &Document) -> HashSet<String> {
+    let guided: Vec<&Symbol> = doc.symbols.iter().filter(|s| doc.symbol_nine_slice(&s.name).is_some()).collect();
+    let mut sliced = symbols_shown(doc, guided.iter().map(|s| &s.art).collect(), None);
+    sliced.extend(guided.iter().map(|s| s.name.clone()));
+    sliced
+}
+
+/// The names of symbols with overridden instances in layers, symbol art, or opacity masks.
+fn overridden_symbols(doc: &Document) -> HashSet<String> {
+    let mut overridden = HashSet::new();
+    for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        vectorz_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && !n.extras().symbol_overrides.is_empty()
+            {
+                overridden.insert(symbol.clone());
+            }
+        });
+    }
+    overridden
+}
+
+/// The symbols with template layers in their art, or in that of the symbols they show.
+#[derive(Default)]
+struct Sketched {
+    names: HashSet<String>,
+    /// Those that hold other art too, all of it below or all of it above the template layers
+    /// ([`layering`]), by name, with the symbols that hold each on its own.
+    parts: HashMap<String, SymbolParts>,
+    /// Those that hold no other art that the file has, by name, with what they draw ([`add_runs`]).
+    only: HashMap<String, Vec<bool>>,
+    /// Generated symbols whose hidden objects are written.
+    retains_hidden: HashSet<String>,
+    /// The symbols, with template layers or not, with instances that change the appearance of objects
+    /// in the art, which they find by their places in it.
+    overridden: HashSet<String>,
+}
+
+/// The names of the symbols with the two parts of a symbol's art.
+struct SymbolParts {
+    /// The art outside the template layers.
+    art: String,
+    /// The art of the template layers.
+    sketch: String,
+    /// What the symbol draws of the two, from the bottom up ([`add_runs`]).
+    runs: Vec<bool>,
+}
+
+impl Sketched {
+    /// Those of `prepared`, to which the symbols with their parts are added. A symbol whose box 9-slice
+    /// guides cut has none, because the parts have other boxes. Neither has one whose instances can
+    /// paint a clipping path that the parts share, nor one that shows itself. `copies`: by the name of
+    /// each symbol of `prepared` that `doc` does not have, that of the symbol it is a copy of. `omits`:
+    /// are the hidden objects in the symbol of a name left out of the file?
+    fn split(doc: &Document, prepared: &mut Document, copies: &HashMap<String, String>, omits: &dyn Fn(&str) -> bool) -> Self {
+        let mut sketched = Self { overridden: overridden_symbols(prepared), ..Self::default() };
+        loop {
+            let before = sketched.names.len();
+            for symbol in &prepared.symbols {
+                if !sketched.names.contains(&symbol.name) && holds_template(&symbol.art, &sketched) {
+                    sketched.names.insert(symbol.name.clone());
+                }
+            }
+            if sketched.names.len() == before {
+                break;
+            }
+        }
+        if sketched.names.is_empty() {
+            return sketched;
+        }
+        let sliced = sliced_symbols(prepared);
+        let clear_counts = symbols_shown_by(prepared, takes_in_clear);
+        let mut occupied: HashSet<_> = prepared.symbols.iter().map(|s| s.name.clone()).collect();
+        let mut left = sketched.names.clone();
+        let mut waiting = vec![0; prepared.symbols.len()];
+        let mut dependents: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut ready = BTreeSet::new();
+        for (i, symbol) in prepared.symbols.iter().enumerate().filter(|(_, s)| left.contains(&s.name)) {
+            symbol.art.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                    && left.contains(symbol)
+                {
+                    waiting[i] += 1;
+                    dependents.entry(symbol.clone()).or_default().push(i);
+                }
+            });
+            if waiting[i] == 0 {
+                ready.insert(i);
+            }
+        }
+        // The symbols in the art of others come first, and those that show themselves never do.
+        while let Some(i) = ready.pop_first() {
+            let symbol = prepared.symbols[i].clone();
+            if !left.remove(&symbol.name) {
+                continue;
+            }
+            for index in dependents.remove(&symbol.name).into_iter().flatten() {
+                waiting[index] -= 1;
+                if waiting[index] == 0 {
+                    ready.insert(index);
+                }
+            }
+            let omit = omits(&symbol.name);
+            // An instance can show an object at 0% opacity by an opacity of its own for it.
+            let clear = !sketched.overridden.contains(&symbol.name) && !clear_counts.contains(&symbol.name);
+            let left_out = LeftOut { hidden: omit, clear };
+            let mut runs = vec![];
+            add_runs(&symbol.art, &sketched, left_out, &mut runs);
+            if !runs.contains(&false) {
+                sketched.only.insert(symbol.name.clone(), runs.clone());
+            }
+            if sliced.contains(&symbol.name) || sketched.overridden.contains(&symbol.name) {
+                continue;
+            }
+            if layering(&symbol.art, &sketched, left_out).is_none() {
+                continue;
+            }
+            let mut add = |part: &str, sketch: bool| {
+                let art = part_of(&symbol.art, &sketched, sketch, &mut || prepared.alloc_id());
+                let base = format!("{} {part}", symbol.name);
+                let mut name = base.clone();
+                for suffix in 2.. {
+                    if occupied.insert(name.clone()) {
+                        break;
+                    }
+                    name = format!("{base} {suffix}");
+                }
+                if !omit {
+                    sketched.retains_hidden.insert(name.clone());
+                }
+                prepared.copy_symbol_natural_size(doc, copies.get(&symbol.name).unwrap_or(&symbol.name), &name);
+                prepared.symbols.push(Symbol { name: name.clone(), art, dynamic: symbol.dynamic });
+                name
+            };
+            let parts = SymbolParts { art: add("without templates", false), sketch: add("templates", true), runs };
+            sketched.parts.insert(symbol.name, parts);
+        }
+        sketched
+    }
+}
+
+/// Are the template layers in `n` all above its other art (`true`) or all below it (`false`)? `None`
+/// when there is art on both sides of one, and when `n` holds only one of the two. Then the art can't
+/// be drawn apart from those layers in the same order. It can't either when `n` holds a live object with
+/// template layers in it, or a symbol with other art too but without parts ([`Sketched::parts`]).
+/// Template layers that are `left_out` are on neither side, so the other art comes apart from them, but
+/// not from those in a clipping path, which both parts keep ([`part_of`]).
+fn layering(n: &Node, sketched: &Sketched, left_out: LeftOut) -> Option<bool> {
+    let mut runs = vec![];
+    add_runs(n, sketched, left_out, &mut runs);
+    match runs.as_slice() {
+        [false, true] => Some(true),
+        [false] if (left_out.hidden || left_out.clear) && !clips_to_template(n, sketched) => Some(true),
+        [true, false] => Some(false),
+        _ => None,
+    }
+}
+
+/// Does a clipping path in `n` hold a template layer?
+fn clips_to_template(n: &Node, sketched: &Sketched) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| {
+        found = found || c.clipping_path().is_some_and(|clip| holds_template(clip, sketched));
+    });
+    found
+}
+
+/// The order of the two parts when `n` can be split after clearing its own template flag.
+fn comes_apart(n: &Node, sketched: &Sketched, whole: bool, left_out: LeftOut) -> Option<bool> {
+    if whole {
+        return None;
+    }
+    if !n.is_template() {
+        return layering(n, sketched, left_out);
+    }
+    let mut open = n.clone();
+    if let NodeKind::Layer { template, .. } = &mut open.kind {
+        *template = false;
+    }
+    layering(&open, sketched, left_out)
+}
+
+/// Add what `n` draws to `runs`, from the bottom up: `true` for template layers and `false` for other
+/// art, each once for as many as follow one another. Objects that are `left_out` contribute no runs.
+fn add_runs(n: &Node, sketched: &Sketched, left_out: LeftOut, runs: &mut Vec<bool>) {
+    /// Does this subtree hold art that contributes a run? The parts of a live object that are left out, and
+    /// such members of a layer or group with an effect, fill or stroke of its own that is on, can shape
+    /// what it draws, so they count.
+    fn holds_objects(n: &Node, left_out: LeftOut) -> bool {
+        let effects = n.appearance.effects.iter().any(|e| e.visible);
+        let plain = !effects && !n.appearance.items.iter().any(vectorz_effects::paints) && !n.extras().compound_shape;
+        let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+        let among_members = if plain && container { left_out } else { LeftOut::default() };
+        !left_out.has(n) && !n.is_ruler_guide() && n.children().is_none_or(|ch| ch.iter().any(|c| holds_objects(c, among_members)))
+    }
+    /// Append each run that differs from the last.
+    fn add(runs: &mut Vec<bool>, drawn: &[bool]) {
+        for &template in drawn {
+            if runs.last() != Some(&template) {
+                runs.push(template);
+            }
+        }
+    }
+    if left_out.has(n) {
+        return;
+    }
+    // For an object that does not come apart: art on both sides of a template layer.
+    let whole = [false, true, false];
+    if !holds_template(n, sketched) {
+        if holds_objects(n, left_out) {
+            add(runs, &[false]);
+        }
+        return;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let drawn = sketched.parts.get(symbol).map(|p| &p.runs).or_else(|| sketched.only.get(symbol));
+            add(runs, drawn.map_or(whole.as_slice(), Vec::as_slice));
+        }
+        NodeKind::Layer { template: false, .. } | NodeKind::Group { .. } => {
+            let clip = n.clipping_path();
+            if clip.is_some_and(|clip| without_paint(clip).is_none()) {
+                // The clipping path would paint with the template layers too.
+                return add(runs, &whole);
+            }
+            let paints = |items: &[AppearanceItem]| items.iter().any(|i| i.visible() && !i.paint().is_none());
+            let (below, above) = n.appearance.split_contents();
+            let clip_paint = clip.map(|clip| clip.clip_paint());
+            if paints(below) || clip_paint.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some()) {
+                add(runs, &[false]);
+            }
+            let among_members = left_out.in_members(n);
+            for c in unclipping_children(n) {
+                add_runs(c, sketched, among_members, runs);
+            }
+            if paints(above) || clip_paint.is_some_and(|p| p.stroke.is_some()) {
+                add(runs, &[false]);
+            }
+        }
+        NodeKind::Layer { .. } => add(runs, &[true]),
+        _ => add(runs, &whole),
+    }
+}
+
+/// Clipping path `clip` without its fills and strokes. `None` when it still paints then, as type does,
+/// or when it paints and has effects, which can take the region it clips to from its strokes.
+fn without_paint(clip: &Node) -> Option<Node> {
+    let mut bare = clip.clone();
+    if bare.appearance.effects.is_empty() && bare.appearance.items.iter().all(|i| i.effects().is_empty()) {
+        bare.appearance.items.clear();
+    }
+    let paint = bare.clip_paint();
+    (paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()).then_some(bare)
+}
+
+/// `n` with only the art outside its template layers, or with `sketch` only those layers, which then
+/// have no effects, fills and strokes around them. An empty hidden layer takes the place of each object
+/// left out, so that the others are still found by their places. The clipping paths stay in both, and
+/// the sketch does not paint them.
+fn part_of(n: &Arc<Node>, sketched: &Sketched, sketch: bool, new_id: &mut dyn FnMut() -> NodeId) -> Arc<Node> {
+    let holds = holds_template(n, sketched);
+    let mixed = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => sketched.parts.contains_key(symbol),
+        NodeKind::Layer { template: false, .. } | NodeKind::Group { .. } => true,
+        _ => false,
+    };
+    if !holds || !mixed {
+        if holds == sketch {
+            return n.clone();
+        }
+        let mut empty = Node::layer(new_id(), "", vectorz_doc::LayerColor::Preset(0));
+        empty.visible = false;
+        return Arc::new(empty);
+    }
+    let clip = n.clipping_path_index();
+    let mut part = Node::clone(n);
+    if sketch {
+        part.id = new_id();
+        match part.kind {
+            NodeKind::SymbolInstance { .. } => part.appearance.effects.clear(),
+            _ => part.appearance = Appearance::default().into(),
+        }
+        if part.extras().compound_shape {
+            part.extras_mut().compound_shape = false;
+        }
+    }
+    match &mut part.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            if let Some(parts) = sketched.parts.get(symbol.as_str()) {
+                symbol.clone_from(if sketch { &parts.sketch } else { &parts.art });
+            }
+        }
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            for (_, c) in children.iter_mut().enumerate().filter(|(i, _)| Some(*i) != clip) {
+                *c = part_of(c, sketched, sketch, new_id);
+            }
+            if sketch
+                && let Some(path) = clip.and_then(|clip| children.get_mut(clip))
+                && let Some(bare) = without_paint(path)
+            {
+                *path = Arc::new(bare);
+            }
+        }
+        _ => {}
+    }
+    Arc::new(part)
+}
+
+/// A layer in place of layer `n`, or a group in place of another object, to hold `n` and other art.
+/// It takes over how `n` shows, so that `n` does not show that way twice.
+fn holder_of(n: &mut Node, new_id: &mut dyn FnMut() -> NodeId) -> Node {
+    let mut holder = if n.is_layer() { n.clone() } else { Node::group(n.id, vec![]) };
+    holder.id = new_id();
+    holder.appearance = Appearance::default().into();
+    if let NodeKind::Layer { clip, .. } = &mut holder.kind {
+        *clip = false;
+    }
+    (holder.visible, n.visible) = (n.visible, true);
+    (holder.locked, n.locked) = (n.locked, false);
+    (holder.opacity, n.opacity) = (n.opacity, 1.0);
+    (holder.blend, n.blend) = (n.blend, BlendMode::Normal);
+    if n.extras().mask.is_some() {
+        let mask = n.extras_mut().mask.take();
+        holder.extras_mut().mask = mask;
+    }
+    holder
+}
+
+/// `n`, a layer, group or symbol instance with template layers and other art in it, as a layer or group
+/// of its two parts ([`part_of`]): the art, with the effects, fills and strokes of `n`, and the
+/// template layers, above that art with `on_top` ([`layering`]) and below it otherwise.
+fn parted(mut n: Node, on_top: bool, sketched: &Sketched, new_id: &mut dyn FnMut() -> NodeId) -> Node {
+    let mut holder = holder_of(&mut n, new_id);
+    let n = Arc::new(n);
+    let mut parts = vec![part_of(&n, sketched, false, new_id), part_of(&n, sketched, true, new_id)];
+    if !on_top {
+        parts.reverse();
+    }
+    if let Some(children) = holder.children_mut() {
+        *children = parts;
+    }
+    holder
+}
+
+/// Does a child of `n`, including its clipping path, hold a template layer?
+fn has_template_child(n: &Node, sketched: &Sketched) -> bool {
+    n.children().into_iter().flatten().any(|c| holds_template(c, sketched))
+}
+
+/// Make the template layers in `n` other layers, and add them to `templates`. The effects, fills and
+/// strokes of a layer or group with template layers in it, in the art of the symbols `sketched` too,
+/// and the effects of an instance of such a symbol would take in the art of those layers, so they stay
+/// on the other art only ([`parted`]). They are left out where the two do not come apart ([`layering`])
+/// and with `whole`, for art whose objects are found by their places or ids. The writer draws none of
+/// them either, and it writes a compound shape as its members.
+fn clear_templates(
+    n: &mut Arc<Node>,
+    sketched: &Sketched,
+    whole: bool,
+    left_out: LeftOut,
+    templates: &mut HashSet<NodeId>,
+    new_id: &mut dyn FnMut() -> NodeId,
+) {
+    if !holds_template(n, sketched) {
+        return;
+    }
+    let inner = has_template_child(n, sketched);
+    let n = Arc::make_mut(n);
+    let was_template = n.is_template();
+    if let NodeKind::Layer { template, .. } = &mut n.kind {
+        *template = false;
+    }
+    let takes_in = match &n.kind {
+        NodeKind::SymbolInstance { .. } => !n.appearance.effects.is_empty(),
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+            inner && (!n.appearance.items.is_empty() || !n.appearance.effects.is_empty() || n.extras().compound_shape)
+        }
+        _ => false,
+    };
+    if takes_in && let Some(on_top) = comes_apart(n, sketched, whole, left_out) {
+        *n = parted(n.clone(), on_top, sketched, new_id);
+    }
+    if was_template {
+        templates.insert(n.id);
+    }
+    match &mut n.kind {
+        NodeKind::Layer { .. } => {
+            if inner {
+                n.appearance = Appearance::default().into();
+            }
+        }
+        NodeKind::Group { .. } => {
+            n.appearance = Appearance::default().into();
+            if n.extras().compound_shape {
+                n.extras_mut().compound_shape = false;
+            }
+        }
+        NodeKind::SymbolInstance { .. } => n.appearance.effects.clear(),
+        _ => {}
+    }
+    // A live object finds some of its objects by their ids.
+    let whole = whole || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    let clip = n.clipping_path_index();
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        clear_templates(c, sketched, whole, if Some(i) == clip { LeftOut::default() } else { left_out }, templates, new_id);
+    }
+}
+
+/// Make the layers `templates` in `n` template layers again.
+fn restore_templates(n: &mut Arc<Node>, templates: &HashSet<NodeId>) {
+    let mut found = false;
+    n.walk(&mut |c| found |= c.is_layer() && templates.contains(&c.id));
+    if !found {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if let NodeKind::Layer { template, .. } = &mut n.kind {
+        *template |= templates.contains(&n.id);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        restore_templates(c, templates);
+    }
+}
+
+/// Does [`clear_templates`] leave out effects, fills or strokes that draw, of an object in `n` with other
+/// art beside its template layers? With `clipping`, count only changes to the clipping region.
+/// `whole` as in [`clear_templates`], `omit` as in [`is_written`].
+fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clipping: bool) -> bool {
+    if (!clipping && !is_written(n, omit)) || !holds_template(n, sketched) {
+        return false;
+    }
+    // An object at 0% opacity clips too, and an instance or a blend can show one (`whole`).
+    let left_out = if clipping { LeftOut::default() } else { LeftOut { hidden: omit, clear: !whole } };
+    let among_members = left_out.in_members(n);
+    let other_art = |c: &Arc<Node>| {
+        let mut runs = vec![];
+        add_runs(c, sketched, among_members, &mut runs);
+        runs.contains(&false)
+    };
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let effects = n
+        .appearance
+        .effects
+        .iter()
+        .any(|e| e.visible && !vectorz_effects::is_raster(&e.id) && !(instance && vectorz_effects::is_pathfinder(&e.id)));
+    let paints = || n.appearance.items.iter().any(|i| i.visible() && vectorz_effects::paints_when_shown(i));
+    let takes_in = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => !clipping && effects && !sketched.only.contains_key(symbol),
+        NodeKind::Layer { .. } | NodeKind::Group { .. } if clipping => {
+            (vectorz_effects::has_geometry(&n.appearance.effects) || vectorz_effects::cuts_members(n))
+                && has_template_child(n, sketched)
+                && vectorz_effects::clip_members(n).any(|(_, c)| !matches!(c.kind, NodeKind::SymbolInstance { .. }) && other_art(c))
+        }
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+            let clip = n.clipping_path();
+            // The fills and strokes of a clipping group draw in the region it clips to, whatever it holds.
+            let region_paints = clip.is_some() && paints();
+            let clip_paints = || {
+                let paint = clip.filter(|clip| clip.opacity > 0.0).map(|clip| clip.clip_paint());
+                paint.is_some_and(|p| p.background.is_some() || p.fill.is_some() || p.stroke.is_some())
+            };
+            (effects || paints() || n.is_compound_shape())
+                && has_template_child(n, sketched)
+                && (region_paints || clip_paints() || unclipping_children(n).any(other_art))
+        }
+        _ => false,
+    };
+    if takes_in && comes_apart(n, sketched, whole, left_out).is_none() {
+        return true;
+    }
+    let whole = whole || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    if clipping {
+        return vectorz_effects::clip_members(n).any(|(_, c)| loses_appearance(c, sketched, whole, omit, true));
+    }
+    let clip = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| loses_appearance(c, sketched, whole, omit, Some(i) == clip))
+}
+
+/// Does a Pathfinder operation take hidden objects out of symbol art left intact for overrides or
+/// 9-slice guides? `whole` as in [`clear_templates`], `omit` as in [`is_written`].
+fn loses_hidden(n: &Node, sketched: &Sketched, whole: bool, omit: bool) -> bool {
+    let (NodeKind::Layer { .. } | NodeKind::Group { .. }) = &n.kind else { return false };
+    let mut members = art_children(n);
+    if !is_written(n, omit) {
+        return false;
+    }
+    if vectorz_effects::cuts_members(n) {
+        if !has_template_child(n, sketched) {
+            return members.any(|c| has_hidden_art(c));
+        }
+        // The part without the template layers keeps the operation. The ids of the part do not matter here.
+        if comes_apart(n, sketched, whole, LeftOut::from_file(omit)).is_some()
+            && members.clone().any(|c| has_hidden_art(&part_of(c, sketched, false, &mut || c.id)))
+        {
+            return true;
+        }
+    }
+    members.any(|c| loses_hidden(c, sketched, whole, omit))
+}
+
+/// Keep the hidden objects in the layers and groups of `doc` whose members a Pathfinder operation
+/// replaces as hidden art beside them, for a caller that expands appearances before
+/// [`export_legacy_ai`]. Returns whether some are lost ([`HIDDEN`]) that the file would hold, and
+/// whether some are lost that `hidden` leaves out, including in symbols expanded as art.
+pub fn keep_hidden_members(doc: &mut Document, hidden: HiddenObjects) -> (bool, bool) {
+    let omits = |layer: &Node| hidden == HiddenObjects::Omit && layer.visible;
+    let (mut lost, mut omitted) = (false, false);
+    if !doc.symbols.is_empty() {
+        for (omit, report) in [(false, &mut lost), (true, &mut omitted)] {
+            let layers = doc.layers.iter().filter(|l| omits(l) == omit).collect();
+            *report = loses_hidden_symbol_art(doc, doc, layers, omit, true);
+        }
+    }
+    let (mut has_hidden, mut cuts) = (false, false);
+    for layer in &doc.layers {
+        layer.walk(&mut |n| {
+            has_hidden |= !n.visible;
+            cuts |= vectorz_effects::cuts_members(n);
+        });
+    }
+    if !has_hidden || !cuts {
+        return (lost, omitted);
+    }
+    let source = doc.clone();
+    let boxes = source.symbol_boxes();
+    let mut layers = std::mem::take(&mut doc.layers);
+    let mut new_id = || doc.alloc_id();
+    let mut templates = HashSet::new();
+    for layer in &mut layers {
+        if omits(layer) {
+            omitted |= replaces_hidden_members(layer, true);
+        } else {
+            lost |= keep_hidden(&source, layer, &boxes, &mut templates, &mut new_id, true);
+        }
+    }
+    doc.layers = layers;
+    doc.drop_lookup_cache();
+    (lost, omitted)
+}
+
+/// Does expanding an instance drop hidden members of its symbol? For omissions, `source`
+/// supplies art emptied before baking. `own_geometry` includes instances expanded by the caller.
+fn loses_hidden_symbol_art<'a>(doc: &'a Document, source: &Document, roots: Vec<&'a Arc<Node>>, omit: bool, own_geometry: bool) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let (mut cut, mut reshaped) = (vec![], vec![]);
+    for root in roots {
+        expanding_instances(root, omit, false, &mut cut, &mut reshaped);
+    }
+    let cut = symbols_shown(doc, cut, Some(true));
+    let reshaped = if own_geometry { symbols_shown(doc, reshaped, Some(omit)) } else { HashSet::new() };
+    let loses = |s: &Symbol| {
+        if cut.contains(&s.name) {
+            has_hidden_art(&vectorz_doc::symbol_overrides::root_shown(&s.art))
+        } else {
+            reshaped.contains(&s.name) && replaces_hidden_members(&vectorz_doc::symbol_overrides::root_shown(&s.art), omit)
+        }
+    };
+    doc.symbols.iter().any(loses) || (omit && source.symbols.iter().any(loses))
+}
+
+/// Can the instance's own appearance require expanding its symbol as art?
+fn instance_expands_as_art(n: &Node) -> bool {
+    use vectorz_effects as effects;
+
+    effects::has_geometry(&n.appearance.effects)
+        || effects::has_item_geometry(n)
+        || effects::has_adjustment(n)
+        || effects::has_solid(n)
+        || effects::has_revolve(n)
+        || effects::addons::halftone::has_halftone(n)
+        || n.appearance.items.iter().any(effects::paints)
+        || !n.extras().symbol_overrides.is_empty()
+        || n.extras().repeater_color.is_some()
+        || vectorz_doc::symbol_overrides::scales_art_strokes(n)
+        || (effects::has_instance_row_raster(n)
+            && std::iter::once(n.appearance.effects.as_slice())
+                .chain(n.appearance.items.iter().filter(|i| effects::draws_effects(n, i)).map(|i| i.effects().as_slice()))
+                .flat_map(effects::raster_effects)
+                .all(|fx| fx.is_below()))
+}
+
+/// Collect instances replaced by Pathfinder and instances expanded by their own appearance.
+fn expanding_instances<'a>(n: &'a Arc<Node>, omit: bool, replacing: bool, cut: &mut Vec<&'a Arc<Node>>, reshaped: &mut Vec<&'a Arc<Node>>) {
+    if !is_written(n, omit) {
+        return;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } if replacing && n.visible => cut.push(n),
+        NodeKind::SymbolInstance { .. } if instance_expands_as_art(n) => reshaped.push(n),
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+            let replacing = (replacing && n.visible) || vectorz_effects::cuts_members(n);
+            for child in art_children(n) {
+                expanding_instances(child, omit, replacing, cut, reshaped);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Does a written layer or group replace members that include hidden art?
+fn replaces_hidden_members(n: &Node, omit: bool) -> bool {
+    let (NodeKind::Layer { .. } | NodeKind::Group { .. }) = &n.kind else { return false };
+    let mut members = art_children(n);
+    is_written(n, omit)
+        && if vectorz_effects::cuts_members(n) { members.any(|c| has_hidden_art(c)) } else { members.any(|c| replaces_hidden_members(c, omit)) }
+}
+
+/// Keep the hidden objects in each layer or group in `n` whose members a Pathfinder operation replaces
+/// ([`vectorz_effects::cuts_members`]) as hidden art beside it: below it those before its first
+/// shown object, and above it the others. Those above it also go above its fills and strokes. They
+/// keep their own effects, without those of the objects around them. A hidden unpainted rectangle
+/// takes the place of each in the operation, whose effects can be measured by all of its objects,
+/// as `boxes` measure them. `templates` as in
+/// [`clear_templates`]: an object that is one of them has a holder that is one then. With
+/// `protect_structure`, a container with another template layer in it keeps its structure, and
+/// its template layers are prepared separately. Returns whether hidden art is lost.
+fn keep_hidden(
+    doc: &Document,
+    n: &mut Arc<Node>,
+    boxes: &SymbolBoxes,
+    templates: &mut HashSet<NodeId>,
+    new_id: &mut dyn FnMut() -> NodeId,
+    protect_structure: bool,
+) -> bool {
+    let (mut hidden, mut cuts) = (false, false);
+    n.walk(&mut |c| {
+        hidden |= !c.visible;
+        cuts |= vectorz_effects::cuts_members(c);
+    });
+    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return false };
+    if n.opacity <= 0.0 || !hidden || !cuts {
+        return false;
+    }
+    if !vectorz_effects::cuts_members(n) {
+        let mut lost = false;
+        for c in art_children_mut(Arc::make_mut(n)) {
+            lost |= keep_hidden(doc, c, boxes, templates, new_id, protect_structure);
+        }
+        return lost;
+    }
+    if protect_structure {
+        let mut protected = false;
+        for child in children {
+            child.walk(&mut |c| protected |= c.is_template());
+        }
+        if protected {
+            let mut lost = art_children(n).any(|c| has_hidden_art(c));
+            visit_outer_templates(n, &mut |c| lost |= keep_hidden(doc, c, boxes, templates, new_id, protect_structure));
+            return lost;
+        }
+    }
+    let (mut below, mut above) = (vec![], vec![]);
+    let mut shown = false;
+    let mut lost = split_hidden(doc, n, children, &mut shown, &mut below, &mut above, new_id);
+    if below.is_empty() && above.is_empty() {
+        return lost;
+    }
+    for c in below.iter_mut().chain(&mut above) {
+        lost |= keep_hidden(doc, c, boxes, templates, new_id, protect_structure);
+    }
+    let mut art = Node::clone(n);
+    let mut holder = holder_of(&mut art, new_id);
+    if templates.remove(&art.id) {
+        templates.insert(holder.id);
+    }
+    let was_layer = art.is_layer();
+    if art.clips() {
+        if let NodeKind::Layer { template, .. } = &mut art.kind {
+            *template = false;
+        }
+        // The clipping path of a layer clips its hidden objects too.
+        for members in [&mut below, &mut above] {
+            *members = hidden_group_or_loss(&art, std::mem::take(members), new_id, &mut lost).into_iter().collect();
+        }
+    } else if was_layer {
+        let children = art.children_mut().map(std::mem::take).unwrap_or_default();
+        art.kind = NodeKind::Group { children, clip: false };
+    }
+    for c in art_children_mut(&mut art) {
+        with_hidden_areas(c, was_layer, boxes, new_id);
+    }
+    if let Some(children) = holder.children_mut() {
+        *children = below.into_iter().chain([Arc::new(art)]).chain(above).collect();
+    }
+    *n = Arc::new(holder);
+    lost
+}
+
+/// Visit the outermost template layers among a layer or group's members, skipping clipping paths.
+fn visit_outer_templates(n: &mut Arc<Node>, visit: &mut impl FnMut(&mut Arc<Node>)) {
+    let clip = n.clipping_path_index();
+    if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+        for (_, c) in Arc::make_mut(n).children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
+            if c.is_template() {
+                visit(c);
+            } else {
+                visit_outer_templates(c, visit);
+            }
+        }
+    }
+}
+
+/// Is `n`, which is not a clipping path, a hidden object that the file holds something of when it
+/// includes hidden objects?
+fn is_hidden_art(n: &Node) -> bool {
+    !n.visible && n.opacity > 0.0 && !n.is_ruler_guide() && n.children().is_none_or(|ch| !ch.is_empty())
+}
+
+/// The index of the clipping path, Shaper source, or Image Trace source bitmap among the children of `n`.
+fn source_child(n: &Node) -> Option<usize> {
+    let trace_source = || n.extras().trace.is_some() && n.children().and_then(|c| c.first()).is_some_and(|c| matches!(c.kind, NodeKind::Image(_)));
+    n.clipping_path_index().or_else(|| (n.extras().shaper.is_some() || trace_source()).then_some(0))
+}
+
+/// The children of `n` other than its [`source_child`].
+fn art_children(n: &Node) -> impl Iterator<Item = &Arc<Node>> + Clone {
+    let source = source_child(n);
+    n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != source).map(|(_, c)| c)
+}
+
+/// [`art_children`], to change.
+fn art_children_mut(n: &mut Node) -> impl Iterator<Item = &mut Arc<Node>> {
+    let source = source_child(n);
+    n.children_mut().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != source).map(|(_, c)| c)
+}
+
+/// The children of `n` other than its clipping path.
+fn unclipping_children(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let clip = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != clip).map(|(_, c)| c)
+}
+
+/// Is `n` hidden art ([`is_hidden_art`]), or a shown layer or group with some in it? A template layer
+/// does not count, as an operation around it does not take in its art.
+fn has_hidden_art(n: &Node) -> bool {
+    !n.is_template()
+        && (is_hidden_art(n)
+            || (is_written(n, true)
+                && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+                && art_children(n).any(|c| has_hidden_art(c))))
+}
+
+/// Collect the hidden objects in `n`, one with `children`, in `below` until the first object that the
+/// operation takes in is `shown`, and in `above` after it. A clipping path counts as one when it paints,
+/// as without paint it has no place in the paint order. Returns whether hidden art is lost.
+fn split_hidden(
+    doc: &Document,
+    n: &Node,
+    children: &[Arc<Node>],
+    shown: &mut bool,
+    below: &mut Vec<Arc<Node>>,
+    above: &mut Vec<Arc<Node>>,
+    new_id: &mut dyn FnMut() -> NodeId,
+) -> bool {
+    if n.opacity <= 0.0 {
+        return false;
+    }
+    let mut lost = false;
+    let clip = n.clipping_path().filter(|c| c.opacity > 0.0).map(|c| c.clip_paint());
+    *shown |= clip.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some());
+    let source = source_child(n);
+    for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != source) {
+        if is_hidden_art(c) {
+            (if *shown { &mut *above } else { &mut *below }).push(c.clone());
+        } else if is_written(c, true) {
+            match &c.kind {
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                    let (mut lower, mut upper) = (vec![], vec![]);
+                    lost |= split_hidden(doc, c, children, shown, &mut lower, &mut upper, new_id);
+                    below.extend(hidden_group_or_loss(c, lower, new_id, &mut lost));
+                    above.extend(hidden_group_or_loss(c, upper, new_id, &mut lost));
+                }
+                _ if !*shown => {
+                    let hook = |member: &Node| vectorz_effects::outline_object(Some(doc), member);
+                    *shown = vectorz_effects::takes_part(Some(doc), c, Some(&hook));
+                }
+                _ => {}
+            }
+        }
+    }
+    *shown |= clip.is_some_and(|p| p.stroke.is_some());
+    lost
+}
+
+/// Clipping path `clip` with its effects and without paint. `None` when it still paints then, or when
+/// the region it clips to is another one without its paint.
+fn unpainted(clip: &Node) -> Option<Node> {
+    if let Some(bare) = without_paint(clip) {
+        return Some(bare);
+    }
+    let mut bare = clip.clone();
+    for item in &mut bare.appearance.items {
+        *item.paint_mut() = Paint::None;
+    }
+    if let NodeKind::Text(text) = &mut bare.kind {
+        text.type_path_paint = None;
+        for run in &mut text.runs {
+            run.style.fill = Paint::None;
+            run.style.stroke = Paint::None;
+        }
+    }
+    let same = vectorz_effects::clip_outline(&bare).is_some_and(|region| Some(region) == vectorz_effects::clip_outline(clip));
+    (same && without_paint(&bare).is_some()).then_some(bare)
+}
+
+/// `members`, hidden objects of layer or group `n`, in a hidden group with the name, locking,
+/// transparency and clipping region of `n`. `None` for no members, and when `n` has nothing to clip by.
+fn hidden_group(n: &Node, members: Vec<Arc<Node>>, new_id: &mut dyn FnMut() -> NodeId) -> Option<Arc<Node>> {
+    if members.is_empty() {
+        return None;
+    }
+    let clip = n.clips();
+    let mut children = vec![];
+    if clip {
+        let path = n.clipping_path()?;
+        if !can_gain_outline(path, true) && vectorz_effects::clip_outline(path).is_none() {
+            return None;
+        }
+        // Its effects stay, as they are not scaled with an instance around it. Where the region depends on
+        // the paint, the group has the region that the clipping path has at the size of `n`.
+        let mut region = unpainted(path).or_else(|| vectorz_effects::clip_region_path(path))?;
+        vectorz_doc::random_transform::settle_own(&mut region);
+        region.id = new_id();
+        children.push(Arc::new(region));
+    }
+    children.extend(members);
+    let mut group = Node::new(new_id(), NodeKind::Group { children, clip });
+    group.name.clone_from(&n.name);
+    (group.visible, group.locked, group.opacity, group.blend) = (false, n.locked, n.opacity, n.blend);
+    if n.extras().mask.is_some() {
+        group.extras_mut().mask.clone_from(&n.extras().mask);
+    }
+    Some(Arc::new(group))
+}
+
+/// [`hidden_group`] of `members`. Sets `lost` when there are members but no group, though the clipping
+/// path of `n` can gain an outline: its paint can't be left out of the copy that the group would have.
+fn hidden_group_or_loss(n: &Node, members: Vec<Arc<Node>>, new_id: &mut dyn FnMut() -> NodeId, lost: &mut bool) -> Option<Arc<Node>> {
+    let held = !members.is_empty();
+    let group = hidden_group(n, members, new_id);
+    let clip = n.clipping_path();
+    *lost |= held && group.is_none() && clip.is_some_and(|clip| can_gain_outline(clip, true));
+    group
+}
+
+/// An unpainted object at 0% opacity with the given bounds.
+fn unpainted_area(id: NodeId, bounds: Option<Rect>) -> Node {
+    let mut area = match bounds {
+        Some(bounds) => Node::path(id, craft_geom::shapes::rectangle(bounds), Appearance::default()),
+        None => Node::group(id, vec![]),
+    };
+    area.opacity = 0.0;
+    area
+}
+
+/// Replace hidden objects with unpainted rectangles of the same size, or empty groups for direct
+/// layer members, which are excluded from layer bounds.
+fn with_hidden_areas(n: &mut Arc<Node>, in_layer: bool, boxes: &SymbolBoxes, new_id: &mut dyn FnMut() -> NodeId) {
+    if is_hidden_art(n) {
+        let mut area = unpainted_area(new_id(), (!in_layer).then(|| n.geometric_bounds_with(boxes)).flatten());
+        area.visible = false;
+        *n = Arc::new(area);
+        return;
+    }
+    if has_hidden_art(n) {
+        let in_layer = n.is_layer();
+        for c in art_children_mut(Arc::make_mut(n)) {
+            with_hidden_areas(c, in_layer, boxes, new_id);
+        }
+    }
+}
+
+/// Take the art out of the hidden objects in `n` that the file leaves out, so that it takes nothing
+/// from what an export may generate and place. They stay as hidden groups, which the writer still
+/// reports. Images generate nothing and stay, and so do hidden objects that a clipping path, an effect
+/// or a live object can use. `boxes`, for an `n` that is symbol art whose box 9-slice guides cut,
+/// measure the instances in it: each group then holds an unpainted rectangle as large as its object,
+/// because that box takes in the hidden objects.
+fn empty_hidden(n: &mut Arc<Node>, boxes: Option<&SymbolBoxes>) {
+    let mut found = false;
+    n.walk(&mut |c| found |= !c.visible);
+    let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && !n.is_compound_shape();
+    let plain = n.appearance.items.is_empty() && n.appearance.effects.is_empty() && n.extras().shaper.is_none() && n.extras().graph.is_none();
+    if !found || !container || !plain {
+        return;
+    }
+    let clip = n.clipping_path_index();
+    let Some(children) = Arc::make_mut(n).children_mut() else { return };
+    for (_, c) in children.iter_mut().enumerate().filter(|(i, _)| Some(*i) != clip) {
+        if c.visible {
+            empty_hidden(c, boxes);
+        } else if !c.is_ruler_guide() && !matches!(c.kind, NodeKind::Image(_)) && c.children().is_none_or(|ch| !ch.is_empty()) {
+            let area = boxes.and_then(|boxes| {
+                let mut area = Node::path(c.id, craft_geom::shapes::rectangle(c.geometric_bounds_with(boxes)?), Appearance::default());
+                area.extras_mut().slicing_box = boxes.slicing_box(c);
+                Some(Arc::new(area))
+            });
+            let mut emptied = Node::group(c.id, area.into_iter().collect());
+            emptied.visible = false;
+            emptied.opacity = c.opacity;
+            *c = Arc::new(emptied);
+        }
+    }
+}
+
+/// Does the file hold the art of a symbol instance or live object in `n`, outside other such objects?
+/// `in_hidden`: `n` is in a hidden layer, which is written with the hidden objects in it.
+fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool {
+    if !is_written(n, hidden == HiddenObjects::Omit && !in_hidden) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+            // A clipping path is written as its outline. One without an outline hides the clipped art.
+            let clip = n.clipping_path();
+            unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden))
+                && clip.is_none_or(|clip| vectorz_effects::clip_outline(clip).is_some())
+        }
+        NodeKind::Image(_) => n.is_distorted_image(),
+        NodeKind::SymbolInstance { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Mesh(_)
+        | NodeKind::Repeat(_)
+        | NodeKind::PlacedDocument(_)
+        | NodeKind::Intertwine { .. } => true,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::RulerGuide { .. } => false,
+    }
+}
+
+/// `doc` with the type that starts before its path at the path's start, where it is written, for the box
+/// of the art.
+fn with_type_on_its_path(doc: &Document) -> Cow<'_, Document> {
+    let leads = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.kind.starts_before_path());
+    if !doc.any_node(leads) {
+        return Cow::Borrowed(doc);
+    }
+    let mut placed = doc.clone();
+    placed.edit_nodes_where(leads, |n| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let vectorz_doc::TextKind::OnPath { start, .. } = &mut t.kind
+        {
+            *start = 0.0;
+        }
+    });
+    Cow::Owned(placed)
+}
+
+/// Write the legacy editing program and its PostScript wrapper, with the graphs drawn with graph designs
+/// or series patterns as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
+/// defines no design or pattern.
+fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: bool) -> Result<(LegacyAiOutput, usize), String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
     }
+    // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
+    let _lent = vectorz_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let drawn = doc.with_open_fills_hidden();
+    // Also adds the symbols, patterns and images that the art of placed documents uses, and the files
+    // whose brushes draw its strokes.
+    let scoped = vectorz_brush::with_placed_brushes(&drawn);
+    let prepared = bake_written(&scoped, o.hidden);
+    let doc = prepared.doc.as_ref().unwrap_or(&scoped);
     // The document is y down; art space y up from the artboard's left edge, its top on a whole point.
     let (width, height) = (board.width(), board.height());
     let top = if (height - height.round()).abs() < 1e-6 { height.round() } else { height.ceil() };
     let below = top - height;
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y1 + below]);
     let mut w = Writer::new(doc, to_art, o);
+    w.designs_live = designs_live;
     let mut layers = 0usize;
     for layer in &doc.layers {
         if w.layer(layer) {
@@ -158,11 +1800,29 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
             layers += 1;
         }
     }
+    // The writer finds no symbol instance or live object where baking left plain art of one.
+    let warned = w.warnings.iter().any(|warning| warning == LIVE);
+    if prepared.doc.is_some() && !warned && drawn.layers.iter().any(|layer| writes_live_object(layer, o.hidden, !layer.visible)) {
+        w.warnings.push(LIVE.into());
+    }
+    if prepared.appearance_lost {
+        w.warnings.push(TEMPLATE_BETWEEN.into());
+    }
+    if prepared.hidden_lost && !w.warnings.iter().any(|warning| warning == HIDDEN) {
+        w.warnings.push(HIDDEN.into());
+    }
+    if prepared.hidden_omitted && !w.setting_notes.iter().any(|note| note == HIDDEN) {
+        w.setting_notes.push(HIDDEN.into());
+    }
+    let placed = with_type_on_its_path(doc);
+    let doc = &*placed;
+    let symbols = doc.symbol_boxes();
     let art = doc
         .layers
         .iter()
         .filter(|l| l.visible)
-        .filter_map(|l| l.visual_bounds())
+        .filter_map(|l| l.visual_bounds_with(&symbols))
+        .chain(stroke::without_lobe_fallback(|| vectorz_render::encode::output_bounds_as_held(doc)))
         .map(|b| to_art.transform_rect_bbox(b))
         .filter(|b| b.is_finite())
         .reduce(|a, b| a.union(b))
@@ -172,7 +1832,7 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
     s.push_str(PS_HEADER);
     s.push('\n');
     let _ = writeln!(s, "%%Creator: VectorZ {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "%%Title: {}", latin_string(&title));
+    ps::push_comment(&mut s, "%%Title: ", &latin_string(&title));
     if let Some(t) = o.created {
         let [y, mo, d, h, mi, _] = vectorz_doc::metadata::civil(t);
         let _ = writeln!(s, "%%CreationDate: ({mo}/{d}/{y:04}) ({h:02}:{mi:02})");
@@ -184,14 +1844,22 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
     s.push('\n');
     s.push_str("%%DocumentProcessColors: Cyan Magenta Yellow Black\n");
     for (i, (name, _)) in w.spots.iter().enumerate() {
-        let _ = writeln!(s, "{} {}", if i == 0 { "%%DocumentCustomColors:" } else { "%%+" }, latin_string(name));
+        ps::push_comment(&mut s, if i == 0 { "%%DocumentCustomColors: " } else { ps::MORE }, &latin_string(name));
     }
-    for (i, (name, cmyk)) in w.spots.iter().enumerate() {
-        s.push_str(if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &cmyk.map(f64::from));
-        let _ = writeln!(s, "{}", latin_string(name));
+    let color = |values: &[f32], name: &str| {
+        let mut color = String::new();
+        for v in values {
+            ps::push_nums(&mut color, &[f64::from(*v)]);
+        }
+        color + &latin_string(name)
+    };
+    for (i, (name, full)) in w.spots.iter().filter(|(_, full)| full.rgb.is_none()).enumerate() {
+        ps::push_comment(&mut s, if i == 0 { "%%CMYKCustomColor: " } else { ps::MORE }, &color(&full.cmyk, name));
     }
-    for (i, (name, _)) in w.fonts.iter().enumerate() {
+    for (i, (name, rgb)) in w.spots.iter().filter_map(|(name, full)| Some((name, full.rgb?))).enumerate() {
+        ps::push_comment(&mut s, if i == 0 { "%%RGBCustomColor: " } else { ps::MORE }, &color(&rgb, name));
+    }
+    for (i, writer::Font { name, .. }) in w.fonts.iter().enumerate() {
         let _ = writeln!(s, "{} {name}", if i == 0 { "%%DocumentFonts:" } else { "%%+" });
     }
     s.push_str("%AI5_FileFormat 3\n%AI3_ColorUsage: Color\n");
@@ -215,1231 +1883,23 @@ pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiO
             gradient_def(&mut s, &w, name, g);
         }
     }
+    for text in w.design_definitions.values() {
+        s.push_str(text);
+    }
     s.push_str("%%EndSetup\n");
     s.push_str(&w.body);
     // The page trailer as the specification's script has it (§3); the document trailer takes the
     // prolog's dictionary off the dictionary stack (its procedure set termination, §3).
     s.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\nend\n%%EOF\n");
-    Ok(LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings })
-}
-
-/// The setup's fonts (§3.1, §3.3): `%%IncludeFont` for each, the encoding strings are in (`TE`),
-/// and each font re-encoded to it as `_name` (`TZ`; a TrueType font takes the encoding as its own,
-/// not the standard one, as the specification says of fonts that aren't Type 1).
-fn fonts(s: &mut String, fonts: &[(String, bool)]) {
-    if fonts.is_empty() {
-        return;
-    }
-    for (name, _) in fonts {
-        let _ = writeln!(s, "%%IncludeFont: {name}");
-    }
-    let te = latin::te();
-    s.push_str(&te);
-    // The encoding pairs, without `[` and `TE`.
-    let pairs = te.trim_start_matches('[').trim_end().trim_end_matches("TE").trim_end();
-    for (name, truetype) in fonts {
-        let _ = writeln!(s, "%AI3_BeginEncoding: _{name} {name}");
-        if *truetype {
-            let _ = writeln!(s, "[{pairs}\n/_{name}/{name} 0 0 0 TZ\n%AI3_EndEncoding TrueType");
-        } else {
-            let _ = writeln!(s, "[/_{name}/{name} 0 0 1 TZ\n%AI3_EndEncoding AdobeType");
-        }
-    }
-}
-
-/// The prolog's procedure set, as `%%DocumentSuppliedResources` names it: a file that has it is
-/// read from its program when its layers are asked for ([`crate::import_with`]).
-pub(crate) const PROCSET: &str = "VectorZ_Legacy 1 0";
-
-/// The prolog: a procedure set of this writer's own (`VectorZ_Legacy 1 0`), in a dictionary
-/// (`VCLegacy`) the setup begins and the trailer ends (§1.2: the prolog holds definitions only,
-/// the setup activates them, the trailer deactivates them). It gives each operator the script
-/// uses its meaning in PostScript, so that the file prints and previews as a PostScript program,
-/// written from the PostScript Language Reference and this format's specification (no other
-/// application's procedure set): paths and their painting with the fill and stroke colours,
-/// compound paths painted as one path, clipping groups, guides that don't print, layers that are
-/// hidden or don't print marking nothing, and images drawn from the samples on the comment lines
-/// that follow `XI`. Gradients fill with the colour set before them (the writer sets the first
-/// stop's), and type marks nothing: apps that read the format draw both. The page trailer's
-/// `annotatepage` (§3, Script Setup: `gsave annotatepage grestore showpage`) marks nothing.
-const PROLOG: &str = "%%BeginResource: procset VectorZ_Legacy 1 0
-/VCLegacy 96 dict def
-VCLegacy begin
-/bd {bind def} bind def
-% State: the fill and stroke colours (procedures that set them), their overprints, the fill rule,
-% a clip to make at the next painting operator, a compound path being built, a guide being
-% drawn, whether the layer prints, and what the compound path is painted with.
-/_fc {0 setgray} def /_sc {0 setgray} def
-/_fo false def /_so false def /_eo false def /_w false def /_cp false def /_g false def
-/_on true def /_rf false def /_rs false def
-% Painting: a fill and a stroke that keep the path; the path painted as _rf and _rs say (after
-% the clip W asked for), then ended.
-/_fill {gsave _fc _fo setoverprint _eo {eofill} {fill} ifelse grestore} bd
-/_stroke {gsave _sc _so setoverprint stroke grestore} bd
-/_draw {_w {_eo {eoclip} {clip} ifelse /_w false def} if
- _on _g not and {_rf {_fill} if _rs {_stroke} if} if newpath} bd
-% close? fill? stroke? _r: paints now, or at the end of the compound path being built.
-/_r {/_rs exch def /_rf exch def {closepath} if _cp not {_draw} if} bd
-% Path construction (section 5.3.2) and painting (5.3.3).
-/m {moveto} bd /l {lineto} bd /L {lineto} bd /c {curveto} bd /C {curveto} bd
-/N {false false false _r} bd /n {true false false _r} bd
-/F {false true false _r} bd /f {true true false _r} bd
-/S {false false true _r} bd /s {true false true _r} bd
-/B {false true true _r} bd /b {true true true _r} bd
-/XR {1 eq /_eo exch def} bd
-% Compound paths (5.3.5): one path, painted at its end.
-/*u {/_cp true def} bd /*U {/_cp false def _draw} bd
-% Groups, clipping groups and masks (5.6), locking (5.1), guides (6.1).
-/u {} bd /U {} bd /q {gsave} bd /Q {grestore} bd
-/H {} bd /h {closepath} bd /W {/_w true def} bd
-/A {pop} bd
-/* {pop _g {newpath /_g false def} {/_g true def} ifelse} bd
-% Colours (5.4): fill and stroke colours, overprints; a custom colour as its CMYK equivalent at
-% its tint (tint 0 is the full colour).
-/g {/setgray load 2 array astore cvx /_fc exch def} bd
-/G {/setgray load 2 array astore cvx /_sc exch def} bd
-/k {/setcmykcolor load 5 array astore cvx /_fc exch def} bd
-/K {/setcmykcolor load 5 array astore cvx /_sc exch def} bd
-/Xa {/setrgbcolor load 4 array astore cvx /_fc exch def} bd
-/XA {/setrgbcolor load 4 array astore cvx /_sc exch def} bd
-/_tint {1 exch sub /_t exch def pop 4 {_t mul 4 1 roll} repeat} bd
-/x {_tint k} bd /X {_tint K} bd
-/O {1 eq /_fo exch def} bd /R {1 eq /_so exch def} bd
-/w {setlinewidth} bd /J {setlinecap} bd /j {setlinejoin} bd /M {setmiterlimit} bd /d {setdash} bd
-% Gradients (3.5): definitions are skipped; an instance fills with the colour set before it
-% (the writer sets its first stop's), and BB strokes the path as its flag says.
-/Bn {pop} bd /Bd {pop pop pop} bd /BD {cleartomark} bd
-/Bb {gsave} bd /Bg {12 {pop} repeat} bd /Bh {pop pop pop pop} bd
-/BB {grestore _cp {0 gt {/_rs true def} if}
- {dup 2 eq {closepath} if 0 gt _on and {_stroke} if newpath} ifelse} bd
-% Layers (9): a layer that is hidden or doesn't print marks nothing.
-/Lb {6 {pop} repeat exch pop exch pop 1 eq exch 1 eq and /_on exch def} bd
-/Ln {pop} bd /LB {/_on true def} bd
-% Images (8): the samples, in hex on the comment lines that follow XI, read a line at a time.
-/_l 256 string def /_s 128 string def
-/_row {{currentfile _l readline not {exit} if dup length 1 gt {exit} if pop} loop
- dup length 1 gt {dup length 1 sub 1 exch getinterval /ASCIIHexDecode filter _s readstring pop} {pop ()} ifelse} bd
-/XI {pop pop pop pop /_ic exch def /_ib exch def /_ih exch def /_iw exch def pop pop pop pop
- [1 0 0 -1 0 0] exch matrix concatmatrix
- _on {gsave concat _iw _ih _ib [1 0 0 1 0 0] /_row load false _ic 1 eq {1} {_ic} ifelse colorimage grestore} {pop} ifelse} bd
-% Type (15) is set by the app that reads the file: its operators take their operands and mark
-% nothing; encodings (3.3) are skipped.
-/TE {cleartomark} bd /TZ {cleartomark} bd
-/To {pop} bd /Tp {7 {pop} repeat} bd /TP {} bd /TO {} bd
-/Tr {pop} bd /Tf {pop pop pop pop} bd /Ts {pop} bd /Tz {pop pop} bd /Tt {pop} bd /TA {pop} bd
-/Tl {pop pop} bd /Ta {pop} bd /Ti {pop pop pop} bd /Tx {pop} bd
-% The page trailer (3): annotatepage marks nothing.
-/annotatepage {} bd
-end
-%%EndResource
-";
-
-/// The first line of a PostScript file (the DSC version comment).
-const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment
-
-/// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
-/// last first (`colorSpec colorStyle midPoint rampPoint %_Bs`), `BD`, `%AI5_EndGradient`.
-fn gradient_def(s: &mut String, w: &Writer, name: &str, g: &Gradient) {
-    let name = latin_string(name);
-    let kind = if g.kind == GradientKind::Radial { 1 } else { 0 };
-    let _ = writeln!(s, "%AI5_BeginGradient: {name}\n{name} {kind} {} Bd\n[", g.stops.len());
-    for stop in g.stops.iter().rev() {
-        let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
-        match w.ink(&paint) {
-            Ink::Gray(v) => {
-                ps::push_num(s, f64::from(v));
-                s.push_str(" 0 ");
-            }
-            Ink::Cmyk(c) => {
-                ps::push_nums(s, &c.map(f64::from));
-                s.push_str("1 ");
-            }
-            Ink::Rgb(c, rgb) => {
-                ps::push_nums(s, &c.map(f64::from));
-                ps::push_nums(s, &rgb.map(f64::from));
-                s.push_str("2 ");
-            }
-            Ink::Spot { cmyk, name, tint } => {
-                ps::push_nums(s, &cmyk.map(f64::from));
-                let _ = write!(s, "{} ", latin_string(w.spot_name(&name)));
-                ps::push_num(s, f64::from(1.0 - tint));
-                s.push_str(" 3 ");
-            }
-        }
-        ps::push_nums(s, &[f64::from(stop.midpoint) * 100.0, f64::from(stop.offset) * 100.0]);
-        s.push_str("%_Bs\n");
-    }
-    s.push_str("BD\n%AI5_EndGradient\n");
-}
-
-/// A colour as the format writes it.
-#[derive(Clone, Debug, PartialEq)]
-enum Ink {
-    /// Lightness (1 is white).
-    Gray(f32),
-    Cmyk([f32; 4]),
-    /// RGB, with its CMYK equivalent.
-    Rgb([f32; 4], [f32; 3]),
-    /// A spot colour's full CMYK equivalent, name and tint (1: full).
-    Spot {
-        cmyk: [f32; 4],
-        name: String,
-        tint: f32,
-    },
-}
-
-fn unit(v: f32) -> f32 {
-    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
-}
-
-/// Can `a` be drawn through (a finite, non-flat map)?
-fn invertible(a: Affine) -> bool {
-    let det = a.determinant();
-    det.is_finite() && det.abs() > 1e-12
-}
-
-/// Name `name` as a PostScript string of its characters' Windows-1252 codes (a character outside
-/// Windows-1252 is left out: [`Writer::latin_name`] replaces them first).
-fn latin_string(name: &str) -> String {
-    let bytes: Vec<u8> = name.chars().filter_map(latin::encode).collect();
-    ps::bytes(&bytes)
-}
-
-struct Writer<'a> {
-    doc: &'a Document,
-    /// The document → art space.
-    to_art: Affine,
-    cms: Arc<Cms>,
-    body: String,
-    /// Gradient definitions, by the name objects use.
-    gradients: Vec<(String, Gradient)>,
-    /// Spot colors used: the name written and full CMYK equivalent.
-    spots: Vec<(String, [f32; 4])>,
-    /// The name each spot color (by its swatch's name) is written with ([`Self::spot`]).
-    spot_names: Vec<(String, String)>,
-    warnings: Vec<String>,
-    /// The lock state the last `A` set.
-    locked: bool,
-    /// Symbols and live objects being written inside one another.
-    nest: u32,
-    /// What to do with hidden objects.
-    hidden: HiddenObjects,
-    /// Type as outlines.
-    outline_text: bool,
-    /// The layer being written's hidden objects for its hidden layer, and whether each is locked.
-    hidden_art: Vec<(Node, bool)>,
-    /// Writing a layer that is hidden (or the hidden layer of one's hidden objects): hidden objects
-    /// are written where they are.
-    in_hidden: bool,
-    /// The fonts type is set in: PostScript name, and whether it's TrueType.
-    fonts: Vec<(String, bool)>,
-}
-
-impl<'a> Writer<'a> {
-    fn new(doc: &'a Document, to_art: Affine, o: &LegacyAiOptions) -> Self {
-        Self {
-            doc,
-            to_art,
-            cms: vectorz_color::cms::active(),
-            body: String::new(),
-            gradients: vec![],
-            spots: vec![],
-            spot_names: vec![],
-            warnings: vec![],
-            locked: false,
-            nest: 0,
-            hidden: o.hidden,
-            outline_text: o.outline_text,
-            hidden_art: vec![],
-            in_hidden: false,
-            fonts: vec![],
-        }
-    }
-
-    fn warn(&mut self, w: &str) {
-        if !self.warnings.iter().any(|x| x == w) {
-            self.warnings.push(w.to_string());
-        }
-    }
-
-    fn line(&mut self, s: &str) {
-        self.body.push_str(s);
-        self.body.push('\n');
-    }
-
-    // ---------- layers and objects ----------
-
-    /// `name` with each character outside Windows-1252 (the encoding type and names are written
-    /// in) replaced by `?`; adds the warning `warning` when it replaces one.
-    fn latin_name(&mut self, name: &str, warning: &str) -> String {
-        let mut lost = false;
-        let kept = name
-            .chars()
-            .map(|c| {
-                if latin::encode(c).is_some() {
-                    c
-                } else {
-                    lost = true;
-                    '?'
-                }
-            })
-            .collect();
-        if lost {
-            self.warn(warning);
-        }
-        kept
-    }
-
-    /// A layer's name as a PostScript string in Windows-1252, like the type; a character outside it
-    /// is written as `?`, with a warning.
-    fn layer_name(&mut self, name: &str) -> String {
-        latin_string(&self.latin_name(name, LAYER_NAME))
-    }
-
-    /// Note spot color `name` (its swatch's name), of full CMYK equivalent `cmyk`, as a custom
-    /// color of the document, and give the name it is written with. Its characters outside
-    /// Windows-1252 are written as `?` (with a warning), and it is numbered when another spot color
-    /// is already written with that name; the name is the same each time.
-    fn spot(&mut self, name: &str, cmyk: [f32; 4]) -> String {
-        let written = match self.spot_names.iter().find(|(n, _)| n == name) {
-            Some((_, w)) => w.clone(),
-            None => {
-                let base = self.latin_name(name, TITLE_AND_COLOR_NAMES);
-                let mut written = base.clone();
-                let mut i = 1;
-                while self.spot_names.iter().any(|(_, w)| *w == written) {
-                    i += 1;
-                    written = format!("{base} {i}");
-                }
-                self.spot_names.push((name.to_string(), written.clone()));
-                written
-            }
-        };
-        if !self.spots.iter().any(|(n, _)| *n == written) {
-            self.spots.push((written.clone(), cmyk));
-        }
-        written
-    }
-
-    /// The name spot color `name` (its swatch's name) is written with, once [`Self::spot`] has
-    /// noted it.
-    fn spot_name<'n>(&'n self, name: &'n str) -> &'n str {
-        self.spot_names.iter().find(|(n, _)| n == name).map_or(name, |(_, w)| w.as_str())
-    }
-
-    /// A top-level layer. False when it isn't a layer.
-    fn layer(&mut self, n: &Node) -> bool {
-        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return false };
-        let [r, g, b] = match color {
-            LayerColor::Preset(i) => LAYER_COLORS.get(usize::from(*i)).map_or([79, 128, 255], |c| c.1),
-            LayerColor::Custom(rgb) => *rgb,
-        };
-        let index = match color {
-            LayerColor::Preset(i) if usize::from(*i) < LAYER_COLORS.len() => i64::from(*i),
-            _ => -1,
-        };
-        let flag = |b: bool| u8::from(b);
-        let name = self.layer_name(n.name.as_deref().unwrap_or("Layer"));
-        // A template layer doesn't print and shows dimmed.
-        let _ = writeln!(
-            self.body,
-            "%AI5_BeginLayer\n{} {} {} {} {} 0 {index} {r} {g} {b} Lb\n{} Ln",
-            flag(n.visible),
-            flag(*preview),
-            flag(!n.locked),
-            flag(*printable && !*template),
-            flag(dim_images.is_some() || *template),
-            name,
-        );
-        self.locked = false;
-        self.line("0 A");
-        self.in_hidden = !n.visible;
-        self.contents(children, *clip, false);
-        self.in_hidden = false;
-        self.line("LB\n%AI5_EndLayer--");
-        true
-    }
-
-    /// The hidden layer of top-level layer `n`'s hidden objects, just above it (named after it,
-    /// with its colour, lock and printing). False when it has none.
-    fn hidden_layer(&mut self, n: &Node) -> bool {
-        if self.hidden_art.is_empty() {
-            return false;
-        }
-        let art = std::mem::take(&mut self.hidden_art);
-        let NodeKind::Layer { color, template, printable, .. } = &n.kind else { return false };
-        let [r, g, b] = match color {
-            LayerColor::Preset(i) => LAYER_COLORS.get(usize::from(*i)).map_or([79, 128, 255], |c| c.1),
-            LayerColor::Custom(rgb) => *rgb,
-        };
-        let index = match color {
-            LayerColor::Preset(i) if usize::from(*i) < LAYER_COLORS.len() => i64::from(*i),
-            _ => -1,
-        };
-        let name = format!("{} (hidden)", n.name.as_deref().unwrap_or("Layer"));
-        let name = self.layer_name(&name);
-        let _ = writeln!(
-            self.body,
-            "%AI5_BeginLayer\n0 1 {} {} {} 0 {index} {r} {g} {b} Lb\n{} Ln",
-            u8::from(!n.locked),
-            u8::from(*printable && !*template),
-            u8::from(*template),
-            name,
-        );
-        self.locked = false;
-        self.line("0 A");
-        self.in_hidden = true;
-        for (node, locked) in &art {
-            self.node(node, *locked);
-        }
-        self.in_hidden = false;
-        self.line("LB\n%AI5_EndLayer--");
-        true
-    }
-
-    /// A container's members, the first clipping the others when `clip`; `locked`: the container is.
-    fn contents(&mut self, children: &[Arc<Node>], clip: bool, locked: bool) {
-        if clip {
-            self.clip_group(children, locked);
-        } else {
-            for c in children {
-                self.node(c, locked);
-            }
-        }
-    }
-
-    /// Set the lock state of the objects that follow.
-    fn lock(&mut self, locked: bool) {
-        if locked != self.locked {
-            self.locked = locked;
-            self.line(if locked { "1 A" } else { "0 A" });
-        }
-    }
-
-    /// One object (inside a container locked when `locked`).
-    fn node(&mut self, n: &Node, locked: bool) {
-        if !n.visible && !self.in_hidden {
-            match self.hidden {
-                HiddenObjects::Omit => {
-                    self.warn(HIDDEN);
-                    return;
-                }
-                HiddenObjects::Layer => {
-                    self.warn(HIDDEN_LAYER);
-                    self.hidden_art.push((n.clone(), locked || n.locked));
-                    return;
-                }
-                HiddenObjects::Visible => self.warn(HIDDEN_SHOWN),
-            }
-        }
-        if n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
-            self.warn(TRANSPARENCY);
-        }
-        if n.name.as_deref().is_some_and(|s| !s.is_empty()) && !n.is_layer() {
-            self.warn(NAMES);
-        }
-        let locked = locked || n.locked;
-        match &n.kind {
-            NodeKind::Layer { children, clip, .. } => {
-                self.warn(SUBLAYERS);
-                self.group(children, *clip, locked);
-            }
-            NodeKind::Group { children, clip } => self.group(children, *clip, locked),
-            NodeKind::Path { path, rule, guide, .. } => {
-                self.lock(locked);
-                if *guide {
-                    self.guide(path);
-                } else {
-                    self.shape(n, path, *rule);
-                }
-            }
-            NodeKind::Compound { children, rule } => {
-                self.lock(locked);
-                let mut subpaths = vec![];
-                for p in children.iter().filter_map(|c| c.path_data()) {
-                    subpaths.extend(p.subpaths.iter().cloned());
-                }
-                self.shape(n, &PathData::new(subpaths), *rule);
-            }
-            NodeKind::Text(t) => {
-                self.lock(locked);
-                self.text(t);
-            }
-            NodeKind::Image(im) => {
-                self.lock(locked);
-                self.image(im);
-            }
-            NodeKind::SymbolInstance { symbol, xf } => {
-                self.warn(LIVE);
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
-                {
-                    let mut art = (*sym.art).clone();
-                    art.transform(*xf, false);
-                    art.visible = true;
-                    self.nest += 1;
-                    self.node(&art, locked);
-                    self.nest -= 1;
-                }
-            }
-            NodeKind::Blend { .. }
-            | NodeKind::Envelope { .. }
-            | NodeKind::Mesh(_)
-            | NodeKind::Repeat(_)
-            | NodeKind::PlacedDocument(_)
-            | NodeKind::Intertwine { .. } => {
-                self.warn(LIVE);
-                if self.nest < MAX_NEST {
-                    let g = vectorz_effects::expand_live_deep(Some(self.doc), n);
-                    self.nest += 1;
-                    if let Some(children) = g.children() {
-                        self.group(children, false, locked);
-                    }
-                    self.nest -= 1;
-                }
-            }
-        }
-    }
-
-    /// A group (`u` … `U`), or a clipping group (`q` … `Q`).
-    fn group(&mut self, children: &[Arc<Node>], clip: bool, locked: bool) {
-        if children.is_empty() {
-            return;
-        }
-        self.lock(locked);
-        if clip {
-            self.clip_group(children, locked);
-        } else {
-            self.line("u");
-            self.contents(children, false, locked);
-            self.lock(locked);
-            self.line("U");
-        }
-    }
-
-    /// A clipping group: its first member's outline clips the others (`h W n`). That member's fills
-    /// paint behind the art, inside the clip, and its strokes over it, outside.
-    fn clip_group(&mut self, children: &[Arc<Node>], locked: bool) {
-        let Some((clip, rest)) = children.split_first() else { return };
-        // Nothing to clip by hides the clipped art.
-        let Some((outline, rule)) = vectorz_effects::clip_outline(clip) else { return };
-        let paint = clip.clip_paint();
-        self.lock(locked);
-        self.line("q");
-        let path = PathData::from_bezpath(&outline);
-        self.fill_rule(rule);
-        let several = path.subpaths.len() > 1;
-        if several {
-            self.line("*u");
-        }
-        for sp in path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()) {
-            self.mask(sp);
-        }
-        if several {
-            self.line("*U");
-        }
-        if let Some(fill) = &paint.fill {
-            self.node(fill, locked);
-        }
-        for c in rest {
-            self.node(c, locked);
-        }
-        self.lock(locked);
-        self.line("Q");
-        if let Some(stroke) = &paint.stroke {
-            self.node(stroke, locked);
-        }
-    }
-
-    // ---------- paths ----------
-
-    /// A clipping path (§5.6.2): its points, `h` (closed) or `H`, `W`, then painted with nothing.
-    fn mask(&mut self, sp: &SubPath) {
-        self.subpath(sp);
-        self.line(if sp.closed { "h\nW\nn" } else { "H\nW\nN" });
-    }
-
-    /// A guide (§6): `(N) *`, its path, `(N) *`.
-    fn guide(&mut self, path: &PathData) {
-        for sp in path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()) {
-            self.line("(N) *");
-            self.subpath(sp);
-            self.line("(N) *");
-        }
-    }
-
-    /// A path's fills and strokes: one object with one fill and a plain stroke over it where it
-    /// can be, else a group of an object for each (in paint order).
-    fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule) {
-        if path.is_empty() {
-            return;
-        }
-        let items: Vec<&AppearanceItem> = n
-            .appearance
-            .items
-            .iter()
-            .filter(|i| match i {
-                AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0 && s.width.is_finite(),
-            })
-            .collect();
-        for i in &items {
-            if i.opacity() < 1.0 || i.blend() != BlendMode::Normal {
-                self.warn(TRANSPARENCY);
-            }
-        }
-        match items.as_slice() {
-            [] => self.path_object(path, rule, None, None),
-            [AppearanceItem::Fill(f)] if direct_fill(&f.paint) => self.path_object(path, rule, Some(f), None),
-            [AppearanceItem::Stroke(s)] if direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
-            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if direct_fill(&f.paint) && direct_stroke(s) => {
-                self.path_object(path, rule, Some(f), Some(s))
-            }
-            [one] => self.item(path, rule, one),
-            items => {
-                self.line("u");
-                for i in items {
-                    self.item(path, rule, i);
-                }
-                self.line("U");
-            }
-        }
-    }
-
-    /// One fill or stroke of a path as an object of its own.
-    fn item(&mut self, path: &PathData, rule: FillRule, item: &AppearanceItem) {
-        match item {
-            AppearanceItem::Fill(f) => self.fill_object(path, rule, f),
-            AppearanceItem::Stroke(s) if direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
-            AppearanceItem::Stroke(s) => {
-                self.warn(STROKES);
-                let outline = stroke::outline_region(path, rule, s);
-                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(s.paint.clone()) };
-                self.fill_object(&outline, FillRule::NonZero, &fill);
-            }
-        }
-    }
-
-    /// A fill as an object of its own: patterns as their tiles clipped to the path.
-    fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
-        if direct_fill(&f.paint) {
-            return self.path_object(path, rule, Some(f), None);
-        }
-        let Paint::Pattern { pattern, xf } = &f.paint else {
-            // A freeform gradient: its average colour.
-            self.warn(FREEFORM);
-            let color = match &f.paint {
-                Paint::Gradient(g) => average(&g.gradient),
-                _ => Color::gray(0.5),
-            };
-            let flat = FillLayer { paint: Paint::solid(color), ..f.clone() };
-            return self.path_object(path, rule, Some(&flat), None);
-        };
-        self.warn(PATTERNS);
-        let doc = self.doc;
-        let Some(def) = doc.pattern(pattern) else {
-            let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
-            return self.path_object(path, rule, Some(&flat), None);
-        };
-        let area = path.to_bezpath().bounding_box();
-        let tiles = def.instances_in(*xf, area);
-        self.line("q");
-        self.fill_rule(rule);
-        let several = path.subpaths.len() > 1;
-        if several {
-            self.line("*u");
-        }
-        for sp in path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()) {
-            self.mask(sp);
-        }
-        if several {
-            self.line("*U");
-        }
-        let locked = self.locked;
-        for t in &tiles {
-            self.node(t, locked);
-        }
-        self.lock(locked);
-        self.line("Q");
-    }
-
-    /// A path object painted with `fill` (a colour or a linear or radial gradient) and `stroke`
-    /// (a plain line of a colour) over it; several subpaths make a compound path.
-    fn path_object(&mut self, path: &PathData, rule: FillRule, fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>) {
-        let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-        if subpaths.is_empty() {
-            return;
-        }
-        let gradient = match fill.map(|f| &f.paint) {
-            Some(Paint::Gradient(g)) => Some(self.gradient(g, path.to_bezpath().bounding_box())),
-            _ => None,
-        };
-        if let Some(f) = fill {
-            let paint = match &f.paint {
-                // The colour under the gradient: its first stop's.
-                Paint::Gradient(g) => g.gradient.stops.first().map_or(Paint::None, |s| Paint::solid(s.color)),
-                p => p.clone(),
-            };
-            self.color(&paint, false);
-            self.line(if f.overprint { "1 O" } else { "0 O" });
-        }
-        if let Some(s) = stroke {
-            self.color(&s.paint, true);
-            self.line(if s.overprint { "1 R" } else { "0 R" });
-            self.line_style(s);
-        }
-        self.fill_rule(rule);
-        let op = match (fill.is_some(), stroke.is_some()) {
-            (true, true) => 'b',
-            (true, false) => 'f',
-            (false, true) => 's',
-            (false, false) => 'n',
-        };
-        let several = subpaths.len() > 1;
-        if several {
-            self.line("*u");
-        }
-        for sp in subpaths {
-            self.subpath(sp);
-            if let Some(g) = &gradient {
-                // The gradient fills between `Bb` and `BB`, whose flag strokes the path too (§3.5.3).
-                self.body.push_str(g);
-                self.line(if sp.closed { "f" } else { "F" });
-                self.line(match (stroke.is_some(), sp.closed) {
-                    (false, _) => "0 BB",
-                    (true, false) => "1 BB",
-                    (true, true) => "2 BB",
-                });
-            } else {
-                self.line(&if sp.closed { op.to_string() } else { op.to_ascii_uppercase().to_string() });
-            }
-        }
-        if several {
-            self.line("*U");
-        }
-    }
-
-    /// `rule` as `XR` (1: even-odd).
-    fn fill_rule(&mut self, rule: FillRule) {
-        self.line(if rule == FillRule::EvenOdd { "1 XR" } else { "0 XR" });
-    }
-
-    /// One subpath's points, in art space: `m`, then a line or curve to each point (lower case: the
-    /// point is smooth, upper case: a corner, §5.3.2), and for a closed one the segment back to the
-    /// start, which says whether the start is smooth or a corner (as the specification's examples
-    /// close paths: the start point again, then the painting operator).
-    fn subpath(&mut self, sp: &SubPath) {
-        let Some(first) = sp.anchors.first() else { return };
-        let xf = self.to_art;
-        let s = &mut self.body;
-        let pt = |s: &mut String, p: Point| {
-            let p = xf * p;
-            ps::push_nums(s, &[p.x, p.y]);
-        };
-        pt(s, first.p);
-        s.push_str("m\n");
-        let segment = |s: &mut String, a: &vectorz_geom::Anchor, b: &vectorz_geom::Anchor| {
-            let straight = a.h_out == a.p && b.h_in == b.p;
-            let smooth = b.kind == AnchorKind::Smooth;
-            if straight {
-                pt(s, b.p);
-                s.push_str(if smooth { "l\n" } else { "L\n" });
-            } else {
-                pt(s, a.h_out);
-                pt(s, b.h_in);
-                pt(s, b.p);
-                s.push_str(if smooth { "c\n" } else { "C\n" });
-            }
-        };
-        for pair in sp.anchors.windows(2) {
-            if let [a, b] = pair {
-                segment(s, a, b);
-            }
-        }
-        if sp.closed
-            && sp.anchors.len() > 1
-            && let Some(last) = sp.anchors.last()
-        {
-            segment(s, last, first);
-        }
-    }
-
-    /// The stroke's width, cap, join, miter limit and dashes: `w J j M d`.
-    fn line_style(&mut self, st: &StrokeLayer) {
-        let cap = match st.cap {
-            LineCap::Butt => 0,
-            LineCap::Round => 1,
-            LineCap::Square => 2,
-        };
-        let join = match st.join {
-            LineJoin::Miter => 0,
-            LineJoin::Round => 1,
-            LineJoin::Bevel => 2,
-        };
-        let s = &mut self.body;
-        ps::push_num(s, st.width);
-        let _ = write!(s, " w {cap} J {join} j ");
-        ps::push_num(s, if st.miter_limit.is_finite() { st.miter_limit.max(1.0) } else { 10.0 });
-        s.push_str(" M [");
-        let dash = st.dash.as_ref().filter(|d| d.is_dashed());
-        if let Some(d) = dash {
-            ps::push_nums(s, &d.pattern);
-            s.pop();
-        }
-        s.push_str("] ");
-        ps::push_num(s, dash.map_or(0.0, |d| d.offset));
-        s.push_str(" d\n");
-    }
-
-    // ---------- colour ----------
-
-    /// How `p` (a solid paint) is written.
-    fn ink(&self, p: &Paint) -> Ink {
-        let Paint::Solid { color, swatch, tint } = p else { return Ink::Gray(0.0) };
-        let doc = self.doc;
-        let intent = self.cms.settings().intent;
-        if let Some(name) = swatch
-            && let Some(sw) = doc.swatch(name).filter(|s| s.spot)
-            && let Some(full) = sw.paint.color()
-        {
-            let full = doc.linked_color(full, true);
-            return Ink::Spot { cmyk: self.cms.to_cmyk(&full, intent).map(unit), name: name.clone(), tint: unit(*tint) };
-        }
-        match *color {
-            // Grey is ink coverage; the format's grey is lightness.
-            Color::Gray { k } => Ink::Gray(unit(1.0 - k)),
-            Color::Cmyk { c, m, y, k } => Ink::Cmyk([c, m, y, k].map(unit)),
-            Color::Rgb { r, g, b } => Ink::Rgb(self.cms.to_cmyk(color, intent).map(unit), [r, g, b].map(unit)),
-            Color::Lab { .. } => {
-                let rgb = color.to_rgb().map(unit);
-                Ink::Rgb(self.cms.to_cmyk(color, intent).map(unit), rgb)
-            }
-        }
-    }
-
-    /// Set the fill (or with `stroke`, the stroke) colour to solid paint `p`.
-    fn color(&mut self, p: &Paint, stroke: bool) {
-        let ink = match self.ink(p) {
-            Ink::Spot { cmyk, name, tint } => Ink::Spot { name: self.spot(&name, cmyk), cmyk, tint },
-            ink => ink,
-        };
-        let op = |fill: &'static str, line: &'static str| if stroke { line } else { fill };
-        let s = &mut self.body;
-        match ink {
-            Ink::Gray(v) => {
-                ps::push_num(s, f64::from(v));
-                let _ = writeln!(s, " {}", op("g", "G"));
-            }
-            Ink::Cmyk(c) => {
-                ps::push_nums(s, &c.map(f64::from));
-                let _ = writeln!(s, "{}", op("k", "K"));
-            }
-            Ink::Rgb(_, rgb) => {
-                ps::push_nums(s, &rgb.map(f64::from));
-                let _ = writeln!(s, "{}", op("Xa", "XA"));
-            }
-            Ink::Spot { cmyk, name, tint } => {
-                ps::push_nums(s, &cmyk.map(f64::from));
-                let _ = write!(s, "{} ", latin_string(&name));
-                // The format's tint is how much lighter than the full colour (0: full).
-                ps::push_num(s, f64::from(1.0 - tint));
-                let _ = writeln!(s, " {}", op("x", "X"));
-            }
-        }
-    }
-
-    // ---------- gradients ----------
-
-    /// The definition gradient `g` uses (defined once for each distinct gradient), and its
-    /// instance on a path of bounds `bounds`: `Bb`, a radial's highlight `x y angle fraction Bh`
-    /// (its distance a fraction of the radius, at most 1, §3.5.5; `0 0 0 0 Bh` at the center,
-    /// §3.5.6), `1 (name) x y angle length 1 0 0 1 0 0 Bg`.
-    fn gradient(&mut self, g: &GradientPaint, bounds: Rect) -> String {
-        let name = self.define(&g.gradient, g.swatch.as_deref());
-        for stop in &g.gradient.stops {
-            if stop.opacity < 1.0 {
-                self.warn(TRANSPARENCY);
-            }
-            if let Some(sw) = &stop.swatch {
-                // Spot colours in stops are custom colours too.
-                let p = Paint::Solid { color: stop.color, swatch: Some(sw.clone()), tint: stop.tint };
-                if let Ink::Spot { cmyk, name, .. } = self.ink(&p) {
-                    self.spot(&name, cmyk);
-                }
-            }
-        }
-        let geom = g.resolve(bounds);
-        let (start, end) = (self.to_art * geom.start, self.to_art * geom.end);
-        let d = end - start;
-        let (angle, length) = (d.y.atan2(d.x).to_degrees(), d.hypot());
-        // The matrix is relative to the origin of a canvas whose size the specification doesn't
-        // give (§3.5.4), so it stays the identity: an elliptical radial is written circular.
-        if g.gradient.kind == GradientKind::Radial && (geom.aspect - 1.0).abs() > 1e-6 {
-            self.warn(ELLIPTICAL);
-        }
-        let mut s = String::from("Bb\n");
-        if g.gradient.kind == GradientKind::Radial {
-            // Every radial instance has a highlight (§3.5.5), `0 0 0 0 Bh` at the center (§3.5.6).
-            // It lies within the gradient's circle: one past the radius is written on it.
-            let off: Vec2 = geom.focal.map_or(Vec2::ZERO, |f| self.to_art * f - start);
-            let fraction = if off.hypot() > 1e-9 && length > 1e-9 { off.hypot() / length } else { 0.0 };
-            let (off, angle) = if fraction > 0.0 { (off / fraction.max(1.0), off.y.atan2(off.x).to_degrees()) } else { (Vec2::ZERO, 0.0) };
-            ps::push_nums(&mut s, &[off.x, off.y, angle, fraction.min(1.0)]);
-            s.push_str("Bh\n");
-        }
-        s.push_str("1 ");
-        s.push_str(&latin_string(&name));
-        s.push(' ');
-        ps::push_nums(&mut s, &[start.x, start.y, angle, length]);
-        s.push_str("1 0 0 1 0 0 Bg\n");
-        s
-    }
-
-    /// The name of the definition of `g` (its swatch's name when it has one, with each character
-    /// outside Windows-1252 written as `?` and a warning), defined the first time.
-    fn define(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
-        if let Some((name, _)) = self.gradients.iter().find(|(_, d)| d == g) {
-            return name.clone();
-        }
-        let taken = |n: &str, defs: &[(String, Gradient)]| defs.iter().any(|(m, _)| m == n);
-        let base = self.latin_name(swatch.filter(|s| !s.is_empty()).unwrap_or("Gradient"), TITLE_AND_COLOR_NAMES);
-        let mut name = base.clone();
-        let mut i = 1;
-        while taken(&name, &self.gradients) {
-            i += 1;
-            name = format!("{base} {i}");
-        }
-        self.gradients.push((name.clone(), g.clone()));
-        name
-    }
-
-    // ---------- type ----------
-
-    /// Type: a text object when the format can hold it as text, else its outlines.
-    fn text(&mut self, t: &TextObject) {
-        if !invertible(t.xf) {
-            return;
-        }
-        if !self.outline_text {
-            if writable(t) {
-                return self.text_object(t);
-            }
-            self.warn(TYPE);
-        }
-        self.outlines(t);
-    }
-
-    /// A text object (§15): `type To`, the text path (`a b c d tx ty startPt Tp`, an area's frame
-    /// or the path type runs along, `TP`), then each run's style and characters, `TO`. The matrix
-    /// takes text space (y up, the first baseline's start for point type) to art space; the frame
-    /// and path are in art space, as the specification's examples have them (§15.5).
-    fn text_object(&mut self, t: &TextObject) {
-        if lost_attributes(t) {
-            self.warn(TYPE_ATTRIBUTES);
-        }
-        let m = self.to_art * t.xf * Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
-        let (kind, path, start) = match &t.kind {
-            TextKind::Point => (0, None, 0.0),
-            TextKind::Area { frame } => (1, frame.subpaths.iter().find(|sp| !sp.anchors.is_empty()).cloned(), 0.0),
-            TextKind::OnPath { path, .. } => {
-                let sp = path.subpaths.iter().find(|sp| !sp.anchors.is_empty()).cloned();
-                let fraction = t.kind.path_span().map_or(0.0, |(s, _)| s);
-                let start = sp
-                    .as_ref()
-                    .map_or(0.0, |sp| segment_point(&PathData::new(vec![sp.clone()]).transformed(self.to_art * t.xf).to_bezpath(), fraction));
-                (2, sp, start)
-            }
-        };
-        let _ = writeln!(self.body, "{kind} To");
-        let [a, b, c, d, e, f] = m.as_coeffs();
-        ps::push_nums(&mut self.body, &[a, b, c, d, e, f, start]);
-        self.line("Tp");
-        if let Some(sp) = path {
-            let placed = SubPath::new(sp.anchors.iter().map(|a| a.transform(t.xf)).collect(), sp.closed);
-            self.subpath(&placed);
-            self.line(if sp.closed { "n" } else { "N" });
-        }
-        self.line("TP");
-        let mut para = 0usize;
-        let mut para_start = true;
-        for run in &t.runs {
-            let text = if run.style.all_caps { run.text.to_uppercase() } else { run.text.clone() };
-            let mut pieces = text.split('\n').peekable();
-            while let Some(piece) = pieces.next() {
-                let ends_paragraph = pieces.peek().is_some();
-                if piece.is_empty() && !ends_paragraph {
-                    continue;
-                }
-                if para_start {
-                    self.paragraph(t.para_at(para));
-                    para_start = false;
-                }
-                self.char_style(&run.style, t.para_at(para));
-                let mut bytes: Vec<u8> = piece.chars().filter_map(latin::encode).collect();
-                if ends_paragraph {
-                    bytes.push(b'\r');
-                    para += 1;
-                    para_start = true;
-                }
-                self.body.push_str(&ps::bytes(&bytes));
-                self.line(" Tx");
-            }
-        }
-        self.line("TO");
-    }
-
-    /// A paragraph's attributes: alignment `Ta` and indents `Ti` (first line's, left, right).
-    fn paragraph(&mut self, p: &ParaStyle) {
-        let align = match p.justify {
-            Justify::Auto if p.direction == Some(ParaDirection::RightToLeft) => 2,
-            Justify::Auto | Justify::Left => 0,
-            Justify::Center => 1,
-            Justify::Right => 2,
-            Justify::JustifyLeft | Justify::JustifyCenter | Justify::JustifyRight => 3,
-            Justify::JustifyAll => 4,
-        };
-        let _ = writeln!(self.body, "{align} Ta");
-        ps::push_nums(&mut self.body, &[p.first_line_indent, p.left_indent, p.right_indent]);
-        self.line("Ti");
-    }
-
-    /// A run's character attributes and paint style: `Tr`, its fill and stroke, `Tf`, `Ts`, `Tz`,
-    /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`.
-    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle) {
-        let fill = !st.fill.is_none();
-        let stroke = st.has_stroke();
-        let render = match (fill, stroke) {
-            (true, false) => 0,
-            (false, true) => 1,
-            (true, true) => 2,
-            (false, false) => 3,
-        };
-        let _ = writeln!(self.body, "{render} Tr");
-        if fill {
-            self.color(&st.fill, false);
-            self.line(if st.overprint_fill { "1 O" } else { "0 O" });
-        }
-        if stroke {
-            self.color(&st.stroke, true);
-            self.line(if st.overprint_stroke { "1 R" } else { "0 R" });
-            self.line_style(&st.stroke_layer());
-        }
-        let (name, truetype, ascent, descent) = font_of(st);
-        if !self.fonts.iter().any(|(n, _)| *n == name) {
-            self.fonts.push((name.clone(), truetype));
-        }
-        let size = finite(st.size, 12.0);
-        let _ = write!(self.body, "/_{name} ");
-        ps::push_nums(&mut self.body, &[size, ascent * size, descent * size]);
-        self.line("Tf");
-        ps::push_num(&mut self.body, finite(st.baseline_shift, 0.0));
-        self.line(" Ts");
-        ps::push_nums(&mut self.body, &[finite(st.h_scale, 100.0), finite(st.v_scale, 100.0)]);
-        self.line("Tz");
-        ps::push_num(&mut self.body, finite(st.tracking, 0.0));
-        self.line(" Tt");
-        self.line(if st.kerning.is_none() { "1 TA" } else { "0 TA" });
-        ps::push_nums(&mut self.body, &[finite(st.effective_leading(), size * 1.2), finite(p.space_before, 0.0)]);
-        self.line("Tl");
-    }
-
-    /// Type as its glyphs' outlines: a group of a compound path for each run, with the run's fill
-    /// and stroke.
-    fn outlines(&mut self, t: &TextObject) {
-        let layout = vectorz_text::layout(vectorz_text::FontDb::global(), t);
-        let scale = t.xf.determinant().abs().sqrt();
-        self.line("u");
-        for (i, run) in t.runs.iter().enumerate() {
-            let mut bp = BezPath::new();
-            for g in layout.glyphs.iter().filter(|g| g.run == i) {
-                bp.extend(g.outline.iter());
-            }
-            if bp.elements().is_empty() {
-                continue;
-            }
-            bp.apply_affine(t.xf);
-            let path = PathData::from_bezpath(&bp);
-            let fill =
-                (!run.style.fill.is_none()).then(|| FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(run.style.fill.clone()) });
-            let stroke = run.style.has_stroke().then(|| {
-                let mut s = run.style.stroke_layer();
-                s.width *= scale;
-                s
-            });
-            let items: Vec<AppearanceItem> = fill.map(AppearanceItem::Fill).into_iter().chain(stroke.map(AppearanceItem::Stroke)).collect();
-            let mut n = Node::path(vectorz_doc::NodeId(0), path.clone(), vectorz_doc::Appearance::default());
-            n.appearance = vectorz_doc::Appearance { items, ..vectorz_doc::Appearance::default() }.into();
-            self.shape(&n, &path, FillRule::NonZero);
-        }
-        self.line("U");
-    }
-
-    // ---------- images ----------
-
-    /// An image (§8): `%AI5_File:`, `%AI5_BeginRaster`, its matrix (an art-space matrix applied to
-    /// the pixels with their rows running downwards, `(u, -v)`) as `[ a b c d tx ty ]` and its
-    /// operands with `XI`, its RGB samples in hex on comment lines of [`HEX_LINE`] digits,
-    /// `%AI5_EndRaster`, then `F`. §8.4's examples have no `F`; without it, an app reading the file
-    /// can leave out an image in a clipping group and the art after it. No path is open there, so
-    /// the `F` paints nothing.
-    fn image(&mut self, im: &ImageObject) {
-        let flip = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
-        let m = self.to_art * im.xf * flip;
-        if !invertible(m) {
-            return;
-        }
-        let Some(img) = self.doc.images.get(&im.key).and_then(|b| image::load_from_memory(&b.bytes).ok()) else {
-            self.warn(UNREADABLE_IMAGE);
-            return;
-        };
-        let (w, h) = (img.width(), img.height());
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
-            self.warn(UNREADABLE_IMAGE);
-            return;
-        }
-        // The object places the image's own pixel grid (its width × height) wherever the file's is.
-        let fit = Affine::scale_non_uniform(f64::from(im.width.max(1)) / f64::from(w), f64::from(im.height.max(1)) / f64::from(h));
-        let m = self.to_art * im.xf * fit * flip;
-        let rgba = img.to_rgba8();
-        let mut hex = String::with_capacity(rgba.len() / 4 * 7);
-        hex.push('%');
-        let mut on_line = 0;
-        let mut see_through = false;
-        for px in rgba.pixels() {
-            let [r, g, b, a] = px.0;
-            if a < 255 {
-                see_through = true;
-            }
-            // Over white.
-            let over = |c: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8;
-            for c in [over(r), over(g), over(b)] {
-                let _ = write!(hex, "{c:02X}");
-                on_line += 2;
-                if on_line >= HEX_LINE {
-                    hex.push_str("\n%");
-                    on_line = 0;
-                }
-            }
-        }
-        if hex.ends_with('%') {
-            hex.pop();
-        } else {
-            hex.push('\n');
-        }
-        if see_through {
-            self.warn(IMAGE_ALPHA);
-        }
-        let [a, b, c, d, e, f] = m.as_coeffs();
-        let s = &mut self.body;
-        s.push_str("%AI5_File:\n%AI5_BeginRaster\n[ ");
-        ps::push_nums(s, &[a, b, c, d, e, f]);
-        let _ = writeln!(s, "] 0 0 {w} {h} {w} {h} 8 3 0 0 0 0 XI");
-        s.push_str(&hex);
-        s.push_str("%AI5_EndRaster\nF\n");
-    }
-}
-
-/// Can type `t` be written as text: horizontal, its runs plain characters (no inline graphics)
-/// that 8-bit text can hold, filled and stroked with colours?
-fn writable(t: &TextObject) -> bool {
-    let solid = |p: &Paint| matches!(p, Paint::Solid { .. } | Paint::None);
-    !t.vertical
-        && t.runs.iter().any(|r| !r.text.is_empty())
-        && t.runs.iter().all(|r| {
-            r.inline.is_none()
-                && solid(&r.style.fill)
-                && solid(&r.style.stroke)
-                && (if r.style.all_caps { r.text.to_uppercase() } else { r.text.clone() }).chars().all(|c| latin::encode(c).is_some())
-        })
-}
-
-/// Has type `t` attributes a legacy `.ai` text object can't hold (lost when it's written as text)?
-fn lost_attributes(t: &TextObject) -> bool {
-    let run_lost = |s: &CharStyle| {
-        s.underline
-            || s.strikethrough
-            || s.small_caps.is_some()
-            || s.position != CharPosition::Normal
-            || s.rotation != 0.0
-            || !s.features.is_empty()
-            || !s.font_axes.is_empty()
+    // Every object takes a line or more of the body besides comments and image data (`%`), and the reader
+    // may count a fill it takes apart from its lines again with its points. An object of a definition,
+    // counted twice, takes many bytes.
+    let most = match w.design_definitions.values().map(String::len).sum::<usize>() {
+        0 => 0,
+        definitions => w.body.lines().filter(|l| !l.starts_with('%')).count().saturating_mul(2).saturating_add(definitions),
     };
-    let para_lost = |p: &ParaStyle| p.space_after != 0.0 || !p.tabs.is_empty();
-    t.runs.iter().any(|r| run_lost(&r.style))
-        || t.paragraph_styles().iter().any(para_lost)
-        || (matches!(t.kind, TextKind::Area { .. }) && t.area != AreaOptions::default())
-        || (matches!(t.kind, TextKind::OnPath { .. }) && (t.path_effect != PathEffect::default() || t.path_spacing != 0.0))
-}
-
-/// The font type in style `st` is set in: its PostScript name, whether it's TrueType, and its
-/// ascent and descent (ems). A font that isn't installed is named after its family and style.
-fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
-    let db = vectorz_text::FontDb::global();
-    match db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()) {
-        Some(face) => {
-            let (ascent, descent) = face.vertical_metrics();
-            let em = face.units_per_em().max(1.0);
-            let name = face.postscript_name();
-            (name, face.is_truetype(), ascent / em, descent / em)
-        }
-        None => {
-            let squeeze = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).collect() };
-            let style = squeeze(&st.font_style);
-            let name =
-                if style.is_empty() || style == "Regular" { squeeze(&st.font_family) } else { format!("{}-{style}", squeeze(&st.font_family)) };
-            (if name.is_empty() { "Helvetica".into() } else { name }, false, 0.75, 0.25)
-        }
-    }
-}
-
-/// `v`, or `default` when it isn't finite.
-fn finite(v: f64, default: f64) -> f64 {
-    if v.is_finite() { v } else { default }
-}
-
-/// Where a fraction of `path`'s length is, as the start of type on a path gives it (§15.5.2): the
-/// index of the segment it's on, plus how far along that segment (its curve parameter).
-fn segment_point(path: &BezPath, fraction: f64) -> f64 {
-    use kurbo::ParamCurveArclen;
-    const ACCURACY: f64 = 1e-3;
-    let segments: Vec<kurbo::PathSeg> = path.segments().collect();
-    let lengths: Vec<f64> = segments.iter().map(|s| s.arclen(ACCURACY)).collect();
-    let total: f64 = lengths.iter().sum();
-    if !(total.is_finite() && total > 0.0) {
-        return 0.0;
-    }
-    let mut left = fraction.clamp(0.0, 1.0) * total;
-    for (i, (seg, len)) in segments.iter().zip(&lengths).enumerate() {
-        if left <= *len || i + 1 == segments.len() {
-            let t = if *len > 0.0 { seg.inv_arclen(left.min(*len), ACCURACY) } else { 0.0 };
-            return i as f64 + t.clamp(0.0, 0.9999);
-        }
-        left -= len;
-    }
-    0.0
-}
-
-/// Can `p` paint a path object's fill directly (a colour or a linear or radial gradient)?
-fn direct_fill(p: &Paint) -> bool {
-    match p {
-        Paint::Solid { .. } => true,
-        Paint::Gradient(g) => g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty(),
-        _ => false,
-    }
-}
-
-/// Can stroke `s` be written as the stroke of a path object (a plain line of a colour)?
-fn direct_stroke(s: &StrokeLayer) -> bool {
-    matches!(s.paint, Paint::Solid { .. }) && stroke::is_plain(s)
-}
-
-/// The average colour of a gradient's stops (in RGB).
-fn average(g: &Gradient) -> Color {
-    let n = g.stops.len().max(1) as f32;
-    let sum = g.stops.iter().map(|s| s.color.to_rgb()).fold([0.0f32; 3], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]]);
-    Color::rgb(unit(sum[0] / n), unit(sum[1] / n), unit(sum[2] / n))
+    Ok((LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes }, most))
 }
 
 #[cfg(test)]
-#[path = "tests_legacy_ai.rs"]
 mod tests;

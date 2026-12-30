@@ -62,7 +62,37 @@ pub const TABLE: &[(&str, Class)] = &[
     ("metafile", Class::Layer(3)),
     ("plugins", Class::Layer(2)),
     ("affinity", Class::Standalone),
+    ("freehand", Class::Standalone),
     ("scriptcheck", Class::Standalone),
+    ("js", Class::Standalone),
+    ("apischema", Class::Standalone),
+    ("plugin-worker", Class::Exempt),
+    ("thumbnail-handler", Class::Exempt),
+    ("ql", Class::Exempt),
+    ("cut", Class::Layer(3)),
+    ("quicklook", Class::Layer(4)),
+    ("overlay-gpu", Class::Layer(6)),
+    ("engine-test-support", Class::Testkit),
+    ("engine-tests-draw", Class::Testkit),
+    ("engine-tests-paint", Class::Testkit),
+    ("engine-tests-files", Class::Testkit),
+    ("engine-tests-session", Class::Testkit),
+    ("ui-egui-tests-canvas", Class::Testkit),
+    ("ui-egui-tests-dialogs", Class::Testkit),
+    ("ui-egui-tests-panels", Class::Testkit),
+    ("eps-read", Class::Layer(3)),
+    ("zip", Class::Layer(1)),
+    ("font", Class::Layer(4)),
+    ("ui-dialogs", Class::Layer(6)),
+    ("engine-base", Class::Layer(2)),
+    ("engine-art", Class::Layer(3)),
+    ("graph", Class::Layer(4)),
+    ("script", Class::Layer(4)),
+    ("import", Class::Layer(4)),
+    ("addons", Class::Layer(4)),
+    ("flatten", Class::Layer(4)),
+    ("text-import", Class::Layer(4)),
+    ("testkit-core", Class::Testkit),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
@@ -75,14 +105,40 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["pathops", "effects"],
     &["pathops", "trace"],
     &["text", "effects"],
-    &["render", "eps"],
-    &["metafile", "eps"],
+    // The EPS writer checks what it writes against the reader, and exports the reader's functions.
+    &["render", "eps-read", "eps"],
+    // SVG import sizes its element limit from the installed memory the renderer reads (#10165).
+    &["render", "svg"],
+    // Flat exports write CMYK images in the colors the renderer shows.
+    &["render", "metafile"],
+    &["render", "cad"],
+    &["metafile", "eps-read"],
+    // The pictures in a Word document are read as image files are.
+    &["import", "text-import"],
     // Non-native art in Illustrator editing data is a PDF, drawn by the PDF importer.
-    &["pdf", "eps"],
+    &["pdf", "eps-read", "eps"],
     &["plugins", "effects"],
     &["three-d", "effects"],
     // Inflate cuts its surface's grid cells to the shape with Pathfinder's booleans.
     &["pathops", "three-d"],
+    // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
+    // opaque area.
+    &["trace", "effects"],
+    // Remove Background and color masks read an image's pixels, Random Fill finds the series of a graph, and
+    // Trim at Crossings plans its cut with the tool's geometry.
+    &["import", "addons"],
+    &["graph", "addons"],
+    &["tools", "addons"],
+    // Placed art is moved with the tools' transforms, and an image whose plates are renamed gets a
+    // new preview.
+    &["tools", "flatten"],
+    &["import", "flatten"],
+    // Dialogs that reach the app through a trait, which the egui front end implements.
+    &["ui-dialogs", "ui-egui"],
+    // The crates of the interface tests that need only its public items.
+    &["ui-egui", "ui-egui-tests-canvas"],
+    &["ui-egui", "ui-egui-tests-dialogs"],
+    &["ui-egui", "ui-egui-tests-panels"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -95,7 +151,7 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 
 /// External crates that constitute a UI toolkit / windowing dependency.
 /// Entries ending in `*` are prefixes.
-pub const UI_CRATES: &[&str] = &["egui", "eframe", "winit", "egui_kittest", "craft-ui", "rfd", "bevy*"];
+pub const UI_CRATES: &[&str] = &["egui", "eframe", "winit", "egui_kittest", "craft-ui", "craft-keymap", "rfd", "bevy*"];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 6;
@@ -142,7 +198,7 @@ pub enum Violation {
     Unregistered { krate: String },
     Upward { krate: String, dep: String, from: u8, to: u8, kind: DepKind },
     StandaloneHasWorkspaceDep { krate: String, dep: String },
-    TestkitAsNormalDep { krate: String },
+    TestkitAsNormalDep { krate: String, dep: String },
     UiBelowL6 { krate: String, dep: String, layer: u8 },
 }
 
@@ -158,8 +214,8 @@ impl std::fmt::Display for Violation {
             Violation::StandaloneHasWorkspaceDep { krate, dep } => {
                 write!(f, "{krate}: standalone crate must not depend on workspace crate {dep}")
             }
-            Violation::TestkitAsNormalDep { krate } => {
-                write!(f, "{krate}: vectorz-testkit may only be a dev-dependency")
+            Violation::TestkitAsNormalDep { krate, dep } => {
+                write!(f, "{krate}: {dep} may only be a dev-dependency")
             }
             Violation::UiBelowL6 { krate, dep, layer } => {
                 write!(f, "{krate} (L{layer}) depends on UI crate `{dep}`; UI toolkits are only allowed in L6+")
@@ -190,11 +246,13 @@ pub fn check(crates: &[Crate]) -> Vec<Violation> {
                     out.push(Violation::StandaloneHasWorkspaceDep { krate: c.name.clone(), dep: d.name.clone() });
                     continue;
                 }
+                // The testkit exports the helpers of the testkit that does not need the engine.
+                let on_core = (short_name(&c.name), short_name(&d.name), d.kind) == ("testkit", "testkit-core", DepKind::Normal);
                 match classify(&d.name) {
                     // Unregistered deps are reported on their own entry.
                     None => {}
-                    Some(Class::Testkit) if d.kind != DepKind::Dev => {
-                        out.push(Violation::TestkitAsNormalDep { krate: c.name.clone() });
+                    Some(Class::Testkit) if d.kind != DepKind::Dev && !on_core => {
+                        out.push(Violation::TestkitAsNormalDep { krate: c.name.clone(), dep: d.name.clone() });
                     }
                     // The testkit as a dev-dependency is how tests use it.
                     Some(Class::Testkit) => {}
@@ -242,6 +300,45 @@ pub fn from_metadata(meta: &Value) -> Result<Vec<Crate>, String> {
         out.push(Crate { name, deps });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// The interface crate and the feature of it that holds the harness of its tests. The crate's own
+/// tests have the harness without the feature.
+pub const HARNESS: (&str, &str) = ("vectorz-ui-egui", "testing");
+
+/// Reports production paths to either UI harness in `cargo metadata --no-deps` output.
+pub fn harness_in_a_product(meta: &Value) -> Result<Vec<String>, String> {
+    let (app, feature) = HARNESS;
+    let dialogs = "vectorz-ui-dialogs";
+    let harness_crates = [app, dialogs];
+    let texts = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
+    let mut out = Vec::new();
+    for p in meta["packages"].as_array().ok_or("metadata: no packages array")? {
+        let name = p["name"].as_str().ok_or("package without name")?;
+        for d in p["dependencies"].as_array().into_iter().flatten() {
+            let Some(krate) = d["name"].as_str().filter(|name| harness_crates.contains(name)) else { continue };
+            if d["kind"] != "dev" && texts(&d["features"]).iter().any(|f| f == feature) {
+                out.push(format!("{name}: only a dev-dependency may turn on the feature `{feature}` of {krate}, which is for tests"));
+            }
+            let dep = d["rename"].as_str().unwrap_or(krate);
+            for (own, list) in p["features"].as_object().into_iter().flatten() {
+                if name == app && own == feature && krate == dialogs {
+                    continue;
+                }
+                if texts(list).iter().any(|f| *f == format!("{dep}/{feature}") || *f == format!("{dep}?/{feature}")) {
+                    out.push(format!("{name}: its feature `{own}` turns on the feature `{feature}` of {krate}, which is for tests"));
+                }
+            }
+        }
+        if harness_crates.contains(&name) {
+            for (own, list) in p["features"].as_object().into_iter().flatten() {
+                if texts(list).iter().any(|f| f == feature) {
+                    out.push(format!("{name}: its feature `{own}` turns on its feature `{feature}`, which is for tests"));
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -329,9 +426,67 @@ mod tests {
         let v = check(&[c("vectorz-render", &[("vectorz-testkit", Normal, true)])]);
         assert!(matches!(v[..], [Violation::TestkitAsNormalDep { .. }]));
         assert!(check(&[c("vectorz-render", &[("vectorz-testkit", Dev, true)])]).is_empty());
+        let v = check(&[c("vectorz-render", &[("vectorz-testkit-core", Normal, true)])]);
+        assert_eq!(
+            v.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            ["vectorz-render: vectorz-testkit-core may only be a dev-dependency"]
+        );
+        // Only the testkit builds on its part without the engine.
+        assert!(check(&[c("vectorz-testkit", &[("vectorz-testkit-core", Normal, true)])]).is_empty());
+        for (krate, kind) in [("vectorz-engine-test-support", Normal), ("vectorz-testkit", Build)] {
+            let v = check(&[c(krate, &[("vectorz-testkit-core", kind, true)])]);
+            assert!(matches!(v[..], [Violation::TestkitAsNormalDep { .. }]), "{krate} {kind:?}: {v:?}");
+        }
         // testkit itself may use anything up to L5 but not L6 crates.
         assert!(check(&[c("vectorz-testkit", &[("vectorz-engine", Normal, true)])]).is_empty());
         assert!(!check(&[c("vectorz-testkit", &[("vectorz-ui-egui", Normal, true)])]).is_empty());
+    }
+
+    #[test]
+    fn only_the_interfaces_test_crates_use_it_from_a_test_crate() {
+        for area in ["canvas", "dialogs", "panels"] {
+            assert!(check(&[c(&format!("vectorz-ui-egui-tests-{area}"), &[("vectorz-ui-egui", Dev, true)])]).is_empty(), "{area}");
+        }
+        assert!(!check(&[c("vectorz-engine-tests-draw", &[("vectorz-ui-egui", Dev, true)])]).is_empty());
+    }
+
+    #[test]
+    fn only_a_dev_dependency_turns_the_harness_on() {
+        let found = |name: &str, dep: &str, features: &str| {
+            let meta = format!(r#"{{"packages":[{{"name":"{name}","dependencies":[{dep}],"features":{features}}}]}}"#);
+            harness_in_a_product(&serde_json::from_str(&meta).unwrap()).unwrap()
+        };
+        for krate in ["vectorz-ui-egui", "vectorz-ui-dialogs"] {
+            let dep = |kind: &str, features: &str| format!(r#"{{"name":"{krate}","kind":{kind},"rename":null,"features":[{features}]}}"#);
+            assert_eq!(found("vectorz-ui-egui-tests-panels", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0]);
+            assert_eq!(found("vectorz", &dep("null", r#""bundled-fonts""#), &format!(r#"{{"default":["{krate}/bundled-fonts"]}}"#)), [""; 0]);
+            assert_eq!(found("vectorz", &dep(r#""dev""#, r#""testing""#), "{}"), [""; 0], "an app's own tests");
+            let shown = format!("vectorz: only a dev-dependency may turn on the feature `testing` of {krate}, which is for tests");
+            for kind in ["null", r#""build""#] {
+                assert_eq!(found("vectorz", &dep(kind, r#""testing""#), "{}"), [shown.as_str()], "{kind}");
+            }
+            assert_eq!(found("vectorz-ui-egui-tests-panels", &dep("null", r#""testing""#), "{}").len(), 1, "a normal dependency");
+            for suffix in ["/testing", "?/testing"] {
+                let shown = format!("vectorz-web: its feature `full` turns on the feature `testing` of {krate}, which is for tests");
+                let features = format!(r#"{{"full":["{krate}{suffix}"]}}"#);
+                assert_eq!(found("vectorz-web", &dep("null", ""), &features), [shown], "{features}");
+            }
+            let renamed = format!(r#"{{"name":"{krate}","kind":null,"rename":"ui","features":[]}}"#);
+            assert_eq!(found("vectorz-web", &renamed, r#"{"full":["ui/testing"]}"#).len(), 1, "the dependency under another name");
+            let own = found(krate, "", r#"{"default":["interface-fonts","testing"],"testing":[]}"#);
+            assert_eq!(own, [format!("{krate}: its feature `default` turns on its feature `testing`, which is for tests")]);
+        }
+
+        let dialogs = r#"{"name":"vectorz-ui-dialogs","kind":null,"rename":null,"features":[]}"#;
+        assert!(found("vectorz-ui-egui", dialogs, r#"{"testing":["vectorz-ui-dialogs/testing"]}"#).is_empty());
+        assert_eq!(
+            found("vectorz-ui-egui", dialogs, r#"{"default":["vectorz-ui-dialogs/testing"]}"#),
+            ["vectorz-ui-egui: its feature `default` turns on the feature `testing` of vectorz-ui-dialogs, which is for tests"],
+        );
+        assert_eq!(
+            found("vectorz-web", dialogs, r#"{"testing":["vectorz-ui-dialogs/testing"]}"#),
+            ["vectorz-web: its feature `testing` turns on the feature `testing` of vectorz-ui-dialogs, which is for tests"],
+        );
     }
 
     #[test]

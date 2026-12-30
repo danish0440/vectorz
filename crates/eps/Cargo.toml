@@ -8,29 +8,43 @@ description = "VectorZ Encapsulated PostScript: a hand-written EPS writer (PostS
 [lints]
 workspace = true
 
+[features]
+# `vectorz_eps::blend_work` and `vectorz_eps::included_eps_reads` for other crates' tests
+# (dev-dependencies only).
+work-count = ["vectorz-eps-read/work-count"]
+
 [dependencies]
-vectorz-geom = { workspace = true }
+# The reader, whose functions this crate exports again.
+vectorz-eps-read = { workspace = true }
+craft-ps = { workspace = true }
+craft-geom = { workspace = true }
 vectorz-color = { workspace = true }
 vectorz-doc = { workspace = true }
 vectorz-effects = { workspace = true }
+# The editing data for other apps writes clipped art cut to its clipping path.
+craft-pathops = { workspace = true }
 vectorz-brush = { workspace = true }
 vectorz-text = { workspace = true }
-# Windows metafile previews, opened when a file's PostScript can't be read.
-vectorz-metafile = { workspace = true }
 # Non-native art in Illustrator editing data (a placed PDF's content, kept as a PDF).
 vectorz-pdf = { workspace = true }
-# The TIFF writer (previews) and PackBits, shared with raster export.
+# The type and brushes the editing data for other apps holds as the renderer draws them.
 vectorz-render = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
+# The images of live effects in the editing data for other apps.
+craft-image-codecs = { workspace = true }
 flate2 = { workspace = true }
 ruzstd = { workspace = true }
-# Images read through `CCITTFaxDecode`.
-hayro-ccitt = { workspace = true }
 # Live effects' params, as the art styles that name them give them.
 serde_json = { workspace = true }
 
 [dev-dependencies]
-vectorz-testkit = { workspace = true }
-# Tests: a Group 4 encoder and the T.4 run codes, to write CCITT test images.
-fax = "0.2"
+craft-eps = { workspace = true }
+# Images read with little memory.
+vectorz-doc = { workspace = true, features = ["image-room"] }
+# Without vectorz-engine, which depends on this crate.
+vectorz-testkit = { package = "vectorz-testkit-core", path = "../testkit-core" }
+vectorz-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
+# The counters vectorz-engine's tests turn on, also when this crate is tested without
+# vectorz-engine (`cargo xtask ci shard`).
+vectorz-eps = { path = ".", features = ["work-count"] }

@@ -9,7 +9,8 @@
 //! leads out of the script's folder (`..`), a name or folder longer than [`MAX_PATH`] bytes, or
 //! `JSINCLUDE`. Each file is read once. A queue holds the files still to follow, in the order they
 //! were read, and nothing recurses: each file is reached first at its smallest depth. At most
-//! [`crate::Limits::lookups`] paths are looked up. Once every file is read, an
+//! [`crate::Limits::lookups`] paths are looked up, in the first 64 folders an `#includepath` line
+//! names. Once every file is read, an
 //! `#include` line is a cycle when the file it names includes the file the line is in, directly or
 //! through other files.
 
@@ -17,17 +18,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::analyze::{self, IncludeRef, Known};
-use crate::directives::MAX_PATH;
+use crate::directives::{IncludePaths, MAX_PATH};
 use crate::report::{Acc, IncludeStatus};
 
-/// An included file that was read and is checked: its path inside the script's folder, its text
-/// (and whether it held bytes that aren't UTF-8), and the `#includepath` folders in force at its
-/// start.
+/// An included file that was read and is checked: its path inside the script's folder, its bytes,
+/// and the `#includepath` folders in force at its start, with whether some were left out.
 pub(crate) struct ReadFile {
     pub path: String,
-    pub text: String,
-    pub invalid: bool,
-    pub paths: Rc<[String]>,
+    pub bytes: Vec<u8>,
+    pub paths: Rc<IncludePaths>,
 }
 
 /// What a [`Loader`] found at a path.
@@ -97,10 +96,10 @@ pub(crate) fn follow(
         let folder = if w.file == 0 { String::new() } else { files.get(w.file).map_or("", |f| parent(f)).to_string() };
         for inc in w.includes {
             acc.steps = acc.steps.saturating_add(1);
-            let mut status = IncludeStatus::NotFollowed;
+            let mut status = if inc.value.is_empty() { IncludeStatus::Missing } else { IncludeStatus::NotFollowed };
             let (mut found, mut to): (Option<String>, Option<usize>) = (None, None);
             let mut refused = false;
-            for path in candidates(&folder, &inc.value, &inc.paths) {
+            for path in candidates(&folder, &inc.value, &inc.paths.folders) {
                 acc.steps = acc.steps.saturating_add(1);
                 if let Some(&(before, file)) = read.get(&path) {
                     (status, found, to) = (before, Some(path), file);
@@ -141,18 +140,20 @@ pub(crate) fn follow(
                 files.push(path.clone());
                 let file = files.len() - 1;
                 read.insert(path.clone(), (status, Some(file)));
-                let (text, invalid) = crate::decode(&b);
+                let (text, _) = crate::decode(&b);
                 let mut tallies = Acc::new(limits);
-                let scan = analyze::scan(&text, Some(&path), Rc::clone(&inc.paths), known, &mut tallies);
+                let (text, _) = analyze::unescaped(text, &mut tallies);
+                let declared = analyze::declarations(&text, &mut tallies);
+                let scan = analyze::scan(&text, &declared, &[], Some(&path), Rc::clone(&inc.paths), known, &mut tallies);
                 acc.steps = acc.steps.saturating_add(tallies.steps);
                 known.add(scan.known, limits.entries);
-                checked.push(ReadFile { path: path.clone(), text: text.into_owned(), invalid, paths: Rc::clone(&inc.paths) });
+                checked.push(ReadFile { path: path.clone(), bytes: b, paths: Rc::clone(&inc.paths) });
                 work.push_back(Work { file, includes: scan.includes, depth: w.depth + 1 });
                 (found, to) = (Some(path), Some(file));
                 break;
             }
-            if status == IncludeStatus::Missing && refused {
-                status = IncludeStatus::NotFollowed;
+            if status == IncludeStatus::Missing {
+                status = not_found(&inc, refused);
             }
             if let Some(to) = to {
                 edges.insert((w.file, to));
@@ -163,9 +164,11 @@ pub(crate) fn follow(
             }
         }
     }
-    let reach = reachable(files.len(), &edges, acc);
+    let component = components(files.len(), &edges, acc);
     for r in rows {
-        let cycle = r.to.and_then(|to| reach.get(to)).and_then(|reached| reached.get(r.from)).copied().unwrap_or(false);
+        // An include closes a cycle when the file it includes leads back to the including one:
+        // both are then in one strongly connected component.
+        let cycle = r.to.and_then(|to| component.get(to)).is_some_and(|c| component.get(r.from) == Some(c));
         let status = if cycle { IncludeStatus::Cycle } else { r.status };
         let file = files.get(r.from).filter(|_| r.from > 0).map(String::as_str);
         acc.include(&r.value, r.line, file, status, r.path.as_deref());
@@ -173,30 +176,79 @@ pub(crate) fn follow(
     checked
 }
 
-/// For each of `n` files, the files it includes directly or through other files (itself too),
-/// with `edges` giving the files each one includes.
-fn reachable(n: usize, edges: &BTreeSet<(usize, usize)>, acc: &mut Acc) -> Vec<Vec<bool>> {
+/// The status of an `#include` line whose file is at none of the paths looked up, one of them
+/// `refused`: a folder that the `#includepath` line names past the ones kept may have it.
+fn not_found(inc: &IncludeRef, refused: bool) -> IncludeStatus {
+    if refused {
+        IncludeStatus::NotFollowed
+    } else if inc.paths.cut && !inc.value.is_empty() {
+        IncludeStatus::Limit
+    } else {
+        IncludeStatus::Missing
+    }
+}
+
+/// For each of `n` files, the number of its strongly connected component (files that include each
+/// other, directly or through others, share one), with `edges` giving the files each one includes.
+/// Tarjan's algorithm without recursion: linear in files and edges, where a row of reached files
+/// for every file took their square.
+fn components(n: usize, edges: &BTreeSet<(usize, usize)>, acc: &mut Acc) -> Vec<usize> {
     let mut next: Vec<Vec<usize>> = vec![vec![]; n];
     for &(from, to) in edges {
-        if let Some(v) = next.get_mut(from) {
+        if let (Some(v), true) = (next.get_mut(from), to < n) {
             v.push(to);
         }
     }
-    (0..n)
-        .map(|start| {
-            let mut seen = vec![false; n];
-            let mut stack = vec![start];
-            while let Some(f) = stack.pop() {
-                acc.steps = acc.steps.saturating_add(1);
-                match seen.get_mut(f) {
-                    Some(s) if !*s => *s = true,
-                    _ => continue,
+    const UNSEEN: usize = usize::MAX;
+    let (mut index, mut low, mut component) = (vec![UNSEEN; n], vec![0; n], vec![UNSEEN; n]);
+    let (mut on_stack, mut stack) = (vec![false; n], vec![]);
+    let (mut counter, mut components) = (0, 0);
+    for root in 0..n {
+        if index[root] != UNSEEN {
+            continue;
+        }
+        // Each frame: a file and how many of its includes have been followed.
+        let mut frames = vec![(root, 0)];
+        index[root] = counter;
+        low[root] = counter;
+        counter += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&(f, i)) = frames.last() {
+            acc.steps = acc.steps.saturating_add(1);
+            if let Some(&to) = next[f].get(i) {
+                if let Some(top) = frames.last_mut() {
+                    top.1 += 1;
                 }
-                stack.extend(next.get(f).into_iter().flatten().copied());
+                if index[to] == UNSEEN {
+                    index[to] = counter;
+                    low[to] = counter;
+                    counter += 1;
+                    stack.push(to);
+                    on_stack[to] = true;
+                    frames.push((to, 0));
+                } else if on_stack[to] {
+                    low[f] = low[f].min(index[to]);
+                }
+                continue;
             }
-            seen
-        })
-        .collect()
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[f]);
+            }
+            if low[f] == index[f] {
+                while let Some(g) = stack.pop() {
+                    on_stack[g] = false;
+                    component[g] = components;
+                    if g == f {
+                        break;
+                    }
+                }
+                components += 1;
+            }
+        }
+    }
+    component
 }
 
 /// List the script's `includes` as not read.
@@ -242,9 +294,9 @@ fn join(folder: &str, rel: &str) -> Option<String> {
 /// The paths an `#include` of `name` may mean, from `folder`, in the order they are tried and each
 /// once: the name itself, then the name in each `#includepath` folder. Each is worked out when it
 /// is tried. Names and folders the checker doesn't follow, and names or folders that lead out of
-/// the script's folder, give none.
+/// the script's folder, give none. An empty name also gives none.
 fn candidates<'a>(folder: &'a str, name: &'a str, paths: &'a [String]) -> impl Iterator<Item = String> + 'a {
-    let name = Some(name).filter(|n| !unfollowed(n));
+    let name = Some(name).filter(|n| !n.is_empty() && !unfollowed(n));
     let first = name.and_then(|n| join(folder, n));
     let inside = name
         .into_iter()

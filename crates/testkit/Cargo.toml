@@ -3,23 +3,17 @@ name = "vectorz-testkit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorZ test helpers: fixtures, generators, render comparison, geometry assertions"
+description = "VectorZ test helpers for tests that use the engine: sessions, generators, invariants, and the helpers of vectorz-testkit-core"
 publish = false
 
 [lints]
 workspace = true
 
 [dependencies]
-vectorz-geom = { workspace = true }
-vectorz-color = { workspace = true }
+craft-geom = { workspace = true }
+vectorz-testkit-core = { workspace = true }
 vectorz-doc = { workspace = true }
-vectorz-engine = { workspace = true }
-vectorz-render = { workspace = true }
+vectorz-engine = { workspace = true, features = ["bundled-fonts"] }
 vectorz-format = { workspace = true }
-vectorz-svg = { workspace = true }
-kurbo = { workspace = true }
 serde_json = { workspace = true }
 proptest = { workspace = true }
-image = { workspace = true }
-# A Group 4 encoder and the T.4 run codes, to write CCITT Group 3 TIFFs (`tiff::group3`).
-fax = "0.2"

@@ -1,7 +1,44 @@
 rebrand vectorcraft -> VectorZ
-about credit inserted in: ['crates/ui-egui/src/dialogs/about.rs (fallback, after line 59)']
+about credit inserted in: NOT FOUND
 launcher patches: []
-lines still naming ArtCraft/getartcraft/discord (non-doc): 3
-crates/ui-egui/src/dialogs/about.rs:60: // PINTAZ-ABOUT: required credit (Apache-2.0 change notice; ArtCraft brand licence)
-crates/ui-egui/src/dialogs/about.rs:62: ui.label("Based on VectorCraft by Storytold (ArtCraft), Apache-2.0. Changes by PINTAZ TECHNOLOGIES.");
+lines still naming ArtCraft/getartcraft/discord (non-doc): 40
+crates/ui-egui-tests-canvas/src/chrome/tests.rs:261: /// The app icon, the ArtCraft mark and Home start the bar in that order in every window frame, on one line, and stay
+crates/ui-egui-tests-canvas/src/chrome/tests.rs:310: /// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
+crates/ui-egui/src/brand.rs:5: //! The ArtCraft mark (`docs/brand/`) is a trademark that is shown only as supplied, in blue or in
+crates/ui-egui/src/brand.rs:22: /// The store that holds the ArtCraft mark's texture for each color and size it is drawn at.
+crates/ui-egui/src/brand.rs:25: /// The colors the ArtCraft mark is supplied in, each 1024 px square on a transparent ground.
+crates/ui-egui/src/brand.rs:88: /// The ArtCraft mark as the icon of a button on the title bar. The bar's color picks the supplied
+crates/ui-egui/src/agents.rs:11: //! folders: those set in Preferences › AI Integrations, or `Documents/ArtCraft/Agents/VectorZ`
+crates/ui-egui/src/agents.rs:32: /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorZ`).
+crates/ui-egui/src/chrome.rs:151: /// The start of the bar in every window frame: the brand mark, the ArtCraft mark, Home and the menus.
+crates/ui-egui/src/chrome.rs:247: /// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
+crates/ui-egui/src/chrome.rs:362: /// The ArtCraft mark is drawn square, unrotated and untinted inside its button, from a texture with one texel for
+crates/ui-egui/src/prefs_dialog/model.rs:219: /// The framework's Agents page over the agent settings in the draft. With the suite's `AI-MCP` flag the ArtCraft
+crates/ui-egui/src/prefs_dialog/model.rs:235: "While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorz-cli mcp. Agents open and save 
 crates/engine/src/cmd/help.rs:1: //! Help → community and project links (the ArtCraft Discord, website, this app's page and its
+crates/mcp/Cargo.toml:25: # `automation-agents` and `control-agents`: plain `mcp` finds the open window through the ArtCraft
+crates/mcp/src/agents.rs:39: /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/VectorZ`).
+packaging/linux/postinst.sh:3: # caches, and add the ArtCraft package repository, so a package installed from a release file
+packaging/linux/postinst.sh:38: # The ArtCraft Linux Release Signing Key, 2B76741B414AAD6CD33E631213A005C0B9D7C3ED.
+packaging/linux/postinst.sh:171: name=ArtCraft Linux Packages
+packaging/linux/flatpak/com.pintaz.vectorz.bundle.yml:25: - --filesystem=xdg-data/ArtCraft/versions:ro
+packaging/linux/flatpak/com.pintaz.vectorz.yml:24: - --filesystem=xdg-data/ArtCraft/versions:ro
+packaging/windows/install-policy.wxi:34: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder" Value="[%ProgramFiles(x86)]\ArtCraft\VectorZ\" After="CraftRestoreUserFolder" Sequence="ui" C
+packaging/windows/install-policy.wxi:35: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder32" Value="[%ProgramFiles]\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder" Sequence="ui" C
+packaging/windows/install-policy.wxi:36: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultUserFolder" Value="[LocalAppDataFolder]Programs\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder32" Seque
+packaging/windows/install-policy.wxi:38: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultMachineFolder" Value="[%ProgramW6432]\ArtCraft\VectorZ\" After="CraftRestoreUserFolder" Sequence="ui" Condit
+packaging/windows/install-policy.wxi:39: <SetProperty Id="INSTALLFOLDER" Action="CraftDefaultUserFolder" Value="[LocalAppDataFolder]Programs\ArtCraft\VectorZ\" After="CraftDefaultMachineFolder" Sequenc
+packaging/windows/install-policy.wxi:49: <Control Id="Info" Type="Text" X="20" Y="50" Width="330" Height="30" Text="{\CraftScopeText}An update keeps the existing folder. New copies use the ArtCraft fol
+packaging/windows/check-install-policy.ps1:80: if ($dirs['INSTALLFOLDER'][0] -ne 'CraftSuiteFolder' -or $dirs['CraftSuiteFolder'][1] -ne 'ArtCraft' -or
+packaging/windows/check-install-policy.ps1:82: throw 'Launcher new-install folder must be under the per-user ArtCraft suite root.'
+packaging/windows/check-install-policy.ps1:113: $directories['CraftSuiteFolder'][1] -ne 'ArtCraft') { throw 'Expected the app under the ArtCraft suite folder.' }
+packaging/windows/check-install-policy.ps1:187: $machineFolder = (Join-Path $machineRoot "ArtCraft\$($policy.name)") + '\'
+packaging/windows/check-install-policy.ps1:197: $wanted = if ($scope -eq '1') { $machineFolder } else { (Join-Path $env:LOCALAPPDATA "Programs\ArtCraft\$($policy.name)") + '\' }
+packaging/windows/check-install-policy.ps1:204: $userDefault = (Join-Path $env:LOCALAPPDATA "Programs\ArtCraft\$($policy.name)") + '\'
+apps/vectorz/src/launch_profile.rs:3: //! nightly launches self-isolate into [`craft_nightly::canonical_profile_root`], while ArtCraft
+apps/vectorz/src/host_services.rs:1161: /// Windows: PhotoZ's installer puts it in `ArtCraft\PhotoZ` under a folder of
+apps/vectorz/src/host_services.rs:1220: /// spaces or quotes, like `C:\Program Files\ArtCraft\PhotoZ\photocraft.exe`.
+apps/vectorz/src/host_services.rs:1338: /// registers, then `ArtCraft\PhotoZ` in the per-user and per-machine program folders, then
+apps/vectorz/src/host_services.rs:1364: registered_path(&wide(r"C:\Program Files\ArtCraft\PhotoZ\photocraft.exe")),
+apps/vectorz/src/host_services.rs:1365: Some(std::path::PathBuf::from(r"C:\Program Files\ArtCraft\PhotoZ\photocraft.exe"))
+apps/vectorz-cli/src/main.rs:110: saved agent folders (Documents/ArtCraft/Agents/VectorZ when none is set); the
