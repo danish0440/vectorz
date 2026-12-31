@@ -1,0 +1,1 @@
+The layered packaging fixture guards the `.ai` import, save and reopen path for #868. The test edits live label text, then checks layer order, nested groups and independent Artwork and Dieline visibility through the saved editing copy. It also checks a normal VectorZ reopen. This adds VectorZ coverage. Illustrator 2018 interoperability still needs an Illustrator-side retest.

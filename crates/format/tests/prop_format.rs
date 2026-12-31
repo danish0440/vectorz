@@ -1,18 +1,26 @@
-//! `.vectorz` format: round trips, robustness against garbage, versioning, unknown fields.
+//! Native format round trips and loader robustness for documents built directly. Round trips of
+//! documents built with engine commands are in vectorz-engine-tests-files.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+
+use craft_geom::{Affine, Rect};
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use vectorz_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use vectorz_doc::color::Color;
+use vectorz_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, Symbol};
 use vectorz_format::{SaveOptions, base64_decode, base64_encode, load, load_file, pdf_content, preview, save, save_with, sniff};
-use vectorz_geom::Affine;
-use vectorz_testkit::fixtures;
-use vectorz_testkit::invariants::{check_document, check_native_roundtrip, check_native_roundtrip_exact, doc_json, json_approx_eq};
-use vectorz_testkit::strategies::arb_ops;
+use vectorz_testkit::fixtures::{self, DocBuilder};
+use vectorz_testkit::invariants::{check_document, check_native_roundtrip_exact, doc_json, json_approx_eq};
 
-fn rich_doc() -> Document {
-    (*fixtures::rich_session().doc().unwrap().doc).clone()
+/// A document with a rectangle on each of two layers.
+fn two_rects() -> Document {
+    let mut b = DocBuilder::new(200.0, 100.0);
+    b.rect(Rect::new(10.0, 10.0, 60.0, 40.0), Color::BLACK, |_| {});
+    b.layer("Top");
+    b.rect(Rect::new(40.0, 20.0, 120.0, 80.0), Color::WHITE, |_| {});
+    b.build()
 }
 
 proptest! {
@@ -28,6 +36,7 @@ proptest! {
         prop_assert_eq!(base64_decode(&spaced), Some(data));
     }
 
+    // test-lint: allow no-assertion a fuzz test: any text may decode or not; it only must not panic
     #[test]
     fn base64_decode_never_panics(s in ".{0,64}") {
         let _ = base64_decode(&s);
@@ -42,6 +51,7 @@ proptest! {
     }
 
     /// Mutating a valid file (byte flips / truncation) never panics the loader.
+    // test-lint: allow no-assertion a fuzz test: a damaged file may load or not; it only must not panic
     #[test]
     fn load_mutated_file_never_panics(cut in 0usize..4000, flips in prop::collection::vec((0usize..4000, any::<u8>()), 0..8)) {
         let mut bytes = save(&Document::new(100.0, 100.0), false);
@@ -53,21 +63,6 @@ proptest! {
         let _ = load(&bytes);
     }
 
-    /// Documents produced by random editing survive save → load (numbers to 1e-12).
-    #[test]
-    fn random_documents_roundtrip(ops in arb_ops(5..40)) {
-        let mut s = fixtures::session();
-        for op in &ops {
-            let _ = op.apply(&mut s);
-        }
-        let d = s.doc().unwrap().doc.clone();
-        check_native_roundtrip(&d).map_err(TestCaseError::fail)?;
-        // Pretty and compact encodings load to the same document.
-        let a = doc_json(&load(&save(&d, true)).unwrap());
-        let b = doc_json(&load(&save(&d, false)).unwrap());
-        prop_assert_eq!(a, b);
-    }
-
     /// Embedded image bytes survive the base64 round trip exactly (saves keep the images in use).
     #[test]
     fn images_roundtrip(data in prop::collection::vec(any::<u8>(), 0..2000), key in "[a-z \"\\\\]{1,8}") {
@@ -75,7 +70,7 @@ proptest! {
         d.images.insert(key.clone(), ImageBlob::new("image/png", data.clone()));
         let layer = d.layers[0].id;
         let id = d.alloc_id();
-        let im = ImageObject { key: key.clone(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default() };
+        let im = ImageObject { key: key.clone(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
         d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
         for pretty in [false, true] {
             let back = load(&save(&d, pretty)).unwrap();
@@ -88,7 +83,7 @@ proptest! {
     #[test]
     fn area_type_rows_and_columns_read_as_1_to_100(rows in prop_oneof![0u64..=200, any::<u64>()], columns in prop_oneof![0u64..=200, any::<u64>()]) {
         use vectorz_doc::{AreaOptions, TextKind, TextObject};
-        use vectorz_geom::{Point, Rect, shapes};
+        use craft_geom::{Point, Rect, shapes};
         let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         let mut t = TextObject::point(Point::ZERO, "Rows and columns", Default::default());
         t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 120.0)) };
@@ -106,21 +101,6 @@ proptest! {
         let max = AreaOptions::MAX_ROWS_COLUMNS;
         prop_assert_eq!(read(&back), Some((count(rows).clamp(1, max), count(columns).clamp(1, max))));
         prop_assert_eq!(read(&load(&save(&back, false)).unwrap()), read(&back));
-    }
-
-    /// Compressed and older-version saves of random documents load to the same document.
-    #[test]
-    fn compressed_and_older_saves_roundtrip(ops in arb_ops(5..30)) {
-        let mut s = fixtures::session();
-        for op in &ops {
-            let _ = op.apply(&mut s);
-        }
-        let d = s.doc().unwrap().doc.clone();
-        let want = doc_json(&load(&save(&d, false)).unwrap());
-        for o in [SaveOptions { compress: true, ..SaveOptions::default() }, SaveOptions { version: 2, ..SaveOptions::default() }, SaveOptions { version: 1, pretty: true, ..SaveOptions::default() }] {
-            let back = load(&save_with(&d, &o).unwrap()).unwrap();
-            prop_assert!(json_approx_eq(&doc_json(&back), &want, 1e-12), "{:?} differs", o);
-        }
     }
 
     /// Mutating a compressed file (byte flips / truncation) never panics the loader or the sniffer.
@@ -160,15 +140,24 @@ proptest! {
     }
 }
 
+/// A file's Path Effects are its own business: whatever their parameters hold, they load and save
+/// as they are (the engine's tests draw them).
 #[test]
-fn rich_document_roundtrips() {
-    let d = rich_doc();
-    check_native_roundtrip(&d).unwrap();
-    let bytes = save(&d, true);
-    assert!(sniff(&bytes));
-    let v: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(v["format"], "vectorz");
-    assert_eq!(v["version"], vectorz_format::VERSION);
+fn path_effects_with_junk_params_round_trip() {
+    let mut b = DocBuilder::new(200.0, 100.0);
+    let id = b.rect(Rect::new(10.0, 10.0, 60.0, 40.0), Color::BLACK, |_| {});
+    let mut d = b.build();
+    let effects: Vec<vectorz_doc::Effect> = [
+        ("addon.path.dashes", json!({"dash1": 1e308, "gap1": -1e308, "offset": "x", "alignCorners": 3})),
+        ("addon.path.addAnchors", json!({"count": 1e308, "maxCount": 1e308, "distance": -1e308, "spacing": "distance", "target": []})),
+        ("addon.path.extend", json!(null)),
+    ]
+    .into_iter()
+    .map(|(id, params)| vectorz_doc::Effect { id: id.into(), params, visible: true })
+    .collect();
+    d.node_mut(id).unwrap().appearance.effects = effects.clone();
+    let back = load(&save(&d, true)).unwrap();
+    assert_eq!(back.node(id).unwrap().appearance.effects, effects);
 }
 
 #[test]
@@ -204,7 +193,16 @@ fn unknown_fields_are_preserved() {
 
 #[test]
 fn load_repairs_next_id() {
-    let d = rich_doc();
+    let mut b = DocBuilder::new(200.0, 100.0);
+    let outer = b.alloc();
+    let inner = b.alloc();
+    let path = b.rect_node(Rect::new(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    b.add(Node::group(outer, vec![Arc::new(Node::group(inner, vec![Arc::new(path)]))]));
+    let art = b.rect_node(Rect::new(40.0, 20.0, 120.0, 80.0), Color::WHITE);
+    let symbol_id = art.id;
+    let mut d = b.build();
+    d.symbols.push(Symbol { name: "Stored rectangle".into(), art: Arc::new(art), dynamic: false });
+
     let mut v: Value = serde_json::from_slice(&save(&d, false)).unwrap();
     v["document"]["next_id"] = json!(1);
     let mut back = load(&serde_json::to_vec(&v).unwrap()).unwrap();
@@ -212,18 +210,18 @@ fn load_repairs_next_id() {
     let fresh = back.alloc_id();
     assert!(back.node(fresh).is_none(), "allocated id {fresh} collides");
     let max = fixtures::all_ids(&back).into_iter().map(|NodeId(i)| i).max().unwrap();
-    assert!(fresh.0 > max);
+    assert_eq!(back.symbols[0].art.id, symbol_id);
+    assert!(fresh.0 > max.max(symbol_id.0));
 }
 
 #[test]
 fn approx_equal_documents_compare_equal() {
-    let d = rich_doc();
+    let d = two_rects();
     assert!(json_approx_eq(&doc_json(&d), &doc_json(&d), 0.0));
 }
 
 #[test]
 fn bug_f64_bit_exact_roundtrip() {
-    check_native_roundtrip_exact(&rich_doc()).unwrap();
     let mut d = Document::new(126.86291501015239, 214.69463130731182);
     d.raster_effects_ppi = (0.1 + 0.2) * 1000.0;
     check_native_roundtrip_exact(&d).unwrap();
@@ -233,7 +231,7 @@ fn bug_f64_bit_exact_roundtrip() {
 /// what the Select menu can list, with names that fit and ids the document has.
 #[test]
 fn saved_selections_from_a_file_are_tidied() {
-    let d = rich_doc();
+    let d = two_rects();
     let mut v: Value = serde_json::from_slice(&save(&d, false)).unwrap();
     assert!(v["document"].get("saved_selections").is_none(), "nothing written when there are none");
     assert!(load(&serde_json::to_vec(&v).unwrap()).unwrap().saved_selections.is_empty());
@@ -258,5 +256,45 @@ fn saved_selections_from_a_file_are_tidied() {
     assert_eq!(&load(&save(&back, false)).unwrap().saved_selections, saved);
     // Junk in the member is a format error, not a crash.
     v["document"]["saved_selections"] = json!([{"name": 5, "objects": "x"}]);
+    assert!(load(&serde_json::to_vec(&v).unwrap()).is_err());
+}
+
+/// Saved views (View → New View…) travel with the file, names and viewports intact; older files
+/// have none, and a hostile one is cut down to what the View menu can list, with names that fit
+/// and a zoom the canvas can show.
+#[test]
+fn saved_views_round_trip_and_from_a_file_are_tidied() {
+    use craft_geom::Point;
+    use vectorz_doc::SavedView;
+    let mut d = two_rects();
+    let mut v: Value = serde_json::from_slice(&save(&d, false)).unwrap();
+    assert!(v["document"].get("views").is_none(), "nothing written when there are none");
+    assert!(load(&serde_json::to_vec(&v).unwrap()).unwrap().views.is_empty(), "a file from before views opens");
+    d.views = vec![
+        SavedView { name: "Overview".into(), center: Point::new(306.0, 396.0), zoom: 0.5, rotation: 0.0 },
+        SavedView { name: "Logo detail".into(), center: Point::new(40.25, -12.5), zoom: 8.0, rotation: -30.0 },
+    ];
+    assert_eq!(load(&save(&d, false)).unwrap().views, d.views);
+    let mut list = vec![
+        json!({"name": format!("  {}  ", "x".repeat(1000)), "center": {"x": 1, "y": 2}, "zoom": 2}),
+        json!({"name": "   ", "center": {"x": 0, "y": 0}, "zoom": 1}),
+        json!({"name": "Zero", "center": {"x": 0, "y": 0}, "zoom": 0}),
+        json!({"name": "Negative", "center": {"x": 0, "y": 0}, "zoom": -3}),
+        json!({"name": "Dup", "center": {"x": 5, "y": 6}, "zoom": 3, "rotation": 10}),
+        json!({"name": "Dup", "center": {"x": 0, "y": 0}, "zoom": 1}),
+    ];
+    list.extend((0..100).map(|i| json!({"name": format!("V{i}"), "center": {"x": i, "y": i}, "zoom": 1})));
+    v["document"]["views"] = json!(list);
+    let back = load(&serde_json::to_vec(&v).unwrap()).unwrap();
+    let views = &back.views;
+    assert_eq!(views.len(), SavedView::MAX);
+    assert_eq!(views[0].name, "x".repeat(SavedView::MAX_NAME));
+    assert_eq!((views[1].name.as_str(), views[1].zoom, views[1].rotation), ("Dup", 3.0, 10.0), "the first of a name stays");
+    assert_eq!(views[2].name, "V0", "blank names, a zero or negative zoom and a repeated name go");
+    assert!(views.iter().all(SavedView::is_usable));
+    // What loads saves and loads again unchanged.
+    assert_eq!(&load(&save(&back, false)).unwrap().views, views);
+    // Junk in the member is a format error, not a crash.
+    v["document"]["views"] = json!([{"name": 5, "center": "x", "zoom": "big"}]);
     assert!(load(&serde_json::to_vec(&v).unwrap()).is_err());
 }

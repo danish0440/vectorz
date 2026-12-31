@@ -12,7 +12,22 @@ User-facing names say **VectorZ**. Files, binaries and ids stay lowercase
 
 ## Cutting a release
 
-1. **Bump the version** on `main`. It lives in exactly one place, `[workspace.package] version`
+1. **Update What's New** on `main`, for a new major or minor version. In
+   `crates/ui-egui/src/whats_new/features.rs`, set `RELEASE` to the release (`0.4` for 0.4.0 and its
+   release candidates), remove the last release's entries and their pictures in `assets/whats-new/`,
+   and add the main new features. The comment at the top of the file says what an entry needs. A
+   patch release keeps the list. Then run the check:
+
+   ```sh
+   cargo xtask whats-new --version 0.4.0
+   ```
+
+   It fails when the list is for another release or has no entries, and when an entry is left from an
+   earlier release or has no picture. The Release workflow runs it before it builds anything, with the
+   version it builds, and stops there when it fails; the nightly dry run on `main` only warns. The job's
+   summary lists the merged pull requests with the `enhancement` label since the last published release
+   that no entry names in its `// Pull requests:` comment.
+2. **Bump the version** on `main`. It lives in exactly one place, `[workspace.package] version`
    in the root `Cargo.toml`; every crate inherits it and the packaging scripts read it from there:
 
    ```sh
@@ -20,15 +35,16 @@ User-facing names say **VectorZ**. Files, binaries and ids stay lowercase
    cargo xtask version set 0.4.0       # or 0.4.0-rc.1; updates Cargo.toml and Cargo.lock
    ```
 
-   Commit the change (`Cargo.toml` + `Cargo.lock`) through the normal review flow, as a
+   `version set` prints a reminder when What's New is for another release. Commit the change
+   (`Cargo.toml` + `Cargo.lock`) through the normal review flow, as a
    `Release: VectorZ v0.4.0` commit whose message says what changed for users.
-2. **Merge `main` into `release`** (or fast-forward it) and push. The workflow starts by itself.
-3. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
+3. **Merge `main` into `release`** (or fast-forward it) and push. The workflow starts by itself.
+4. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
    Releases page has a draft `VectorZ v0.4.0`, targeting the pushed commit, with every
    artifact and `SHA256SUMS.txt`. The notes are generated from the merged pull requests.
-4. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there
-   means a signing secret was missing and that artifact is unsigned.
-5. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
+5. **Check it.** Download an installer or two, check their signatures, and read the job summaries.
+   [Secrets](#secrets) lists what a missing signing secret does on each platform.
+6. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
    pre-release suffix (`-rc.1`) is marked as a pre-release.
 
 Pushing to `release` again before you publish rebuilds the same draft and replaces its assets.
@@ -36,17 +52,22 @@ Once the draft is published, the workflow refuses to touch that version again: b
 
 **Test runs:** *Actions › Release › Run workflow* runs the whole pipeline by hand. The optional
 `version` input (such as `0.4.0-rc.1`) overrides `Cargo.toml` for that run only; each build job
-applies it with `cargo xtask version set` before building. The signing jobs (macOS, Windows) and
-the draft-release job run in the `release` environment, which only the `release` branch can use, so
-pick that branch for a full run. Run on any other branch, it is a dry run: the Linux, Flatpak,
-FreeBSD and web jobs build and upload their artifacts, the environment refuses the signing jobs,
-and no draft release is created.
+applies it with `cargo xtask version set` before building. Pick the `release` branch: on any other
+branch the build fails before it starts. With the `flatpak-oci-tag` input, the run builds nothing and
+only publishes that release's Flatpaks. The scheduled run of the Release workflow on `main` is a dry
+run: it builds everything except macOS, signs nothing and creates no draft release.
+
+Flatpak permission repairs need one update through the existing host-side installation method.
+After that update, Help > Check for Updates can inspect and update standalone bundles.
+Repository-managed installations continue to use their package manager; launcher-pinned
+versions keep their selected version. Both Flatpak manifests must grant network access,
+the host Flatpak interface, and read-only access to the shared version choices.
 
 ## What gets built
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (universal: Apple silicon and Intel) | `vectorz-<v>-macos-universal.dmg`, `vectorz-cli-<v>-macos-universal.zip` | `macos-15` |
+| macOS 11+ (Apple silicon, Intel, and universal) | `vectorz-<v>-macos-<arch>.dmg`, `vectorz-cli-<v>-macos-<arch>.zip` | `macos-15` |
 | Windows x64 | `vectorz-<v>-windows-x64.msi`, `vectorz-<v>-windows-x64-portable.zip` | `windows-latest` |
 | Windows x86 (32-bit) | `vectorz-<v>-windows-x86.msi`, `vectorz-<v>-windows-x86-portable.zip` | `windows-latest` |
 | Windows on ARM64 | `vectorz-<v>-windows-arm64.msi`, `vectorz-<v>-windows-arm64-portable.zip` | `windows-latest` (cross-compiled) |
@@ -55,18 +76,61 @@ and no draft release is created.
 | Linux riscv64 | `vectorz-<v>-linux-riscv64.tar.gz` (cross-compiled, glibc >= 2.39; CLI smoke-tested under QEMU) | `ubuntu-24.04` |
 | Linux AppImage updates | `vectorz-<v>-linux-{x86_64,aarch64}.AppImage.zsync` | with the AppImages |
 | Flatpak x86_64, aarch64 | `vectorz-<v>-linux-{x86_64,aarch64}.flatpak` | `ubuntu-24.04`, `ubuntu-24.04-arm` (repackages the Linux tarball) |
-| FreeBSD 14 x86_64 | `vectorz-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 14.3 VM on `ubuntu-latest` |
+| FreeBSD 15.1+ x86_64 | `vectorz-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `vectorz-web-<v>.zip`, a static site (see [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 `vectorz --version` and `vectorz-cli --version` print the version from `Cargo.toml`.
 
 **Fonts.** Every build job checks out [craft-fonts](https://github.com/storytold/craft-fonts) at a
 pinned commit (the `ref:` of its craft-fonts checkout step) and builds with `CRAFT_FONTS_DIR` and
-`CRAFT_FONTS_REQUIRED=1`, so releases embed its Japanese fonts and fail rather than ship without
-them (the web build embeds only the UI font, BIZ UDPGothic Regular, to stay small). The packages carry each embedded font's licence as `OFL-<family>.txt`
-(`copy_font_licences` in `packaging/env.sh`). Bump the pins deliberately, in every job at once.
-The rules are in craftrules `standards/fonts.md`, the build option in
+`CRAFT_FONTS_REQUIRED=1`, so a release fails if its craft-fonts fonts are unavailable. Stable desktop
+packages install those faces, and the `assets/fonts` faces other than Source Sans 3 Regular, in the
+`fonts` folder that the programs read at run time. Each packaging script runs
+`cargo xtask font-folder` with the packaged programs. The command writes the folder, and fails
+before writing it if any of the programs was built for a different folder. Nightly builds compile
+every face into the program (`VECTORZ_EMBED_FONTS=1`). The web build
+embeds the `assets/fonts` faces, the UI font BIZ UDPGothic Regular and a few characters of Noto Sans
+CJK SC for the language names. The site
+serves the faces listed in `crates/text/web-fonts.txt` from its `fonts` folder, each with its license
+beside it. The packages carry the craft-fonts fonts' licenses as `OFL-<family>.txt` and the licenses
+of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundled-<family>.txt` beside
+`NOTICE` in the flat nightly archives and the nightly macOS app. Packaging fails when a font has no license (`packaging/env.sh`,
+`packaging/windows/font-licenses.ps1`). Bump the pins deliberately, in every job at once.
+The build option is in
 [`docs/development.md`](development.md) › Fonts.
+
+### Build stages
+
+By default a packaging script compiles, links and packages in one run. With `--stage <name>`
+(`-BuildStage <name>` in `package.ps1`) it runs a part of that, so several CI jobs can share one
+build. `packaging/linux/package.sh`, `packaging/macos/package.sh`, `packaging/windows/package.ps1`
+and the `nightly.sh` scripts take it.
+
+| Stage | What it does |
+|---|---|
+| `all` | everything (the default) |
+| `libraries` | compiles every crate except the programs |
+| `link` | builds the programs from the compiled crates |
+| `package` | packages the programs that `link` built |
+| `link-package` | `link`, then `package` |
+
+- For every stage except `all`, `CARGO_TARGET_DIR` must be an absolute path when it is set.
+  The `nightly.sh` scripts require an absolute `CARGO_TARGET_DIR` in every stage.
+- Every stage needs the same commit, version, build date, channel, fonts folder (`CRAFT_FONTS_DIR`)
+  and target. Set `VECTORZ_BUILD_DATE` when the jobs can run on different days. A stage fails
+  when the stage before it has not finished in the target folder for the same values.
+- Between two jobs, hand over the target folder with its file times and permissions, and Cargo's
+  build folder when `build.build-dir` puts it elsewhere. The checkout and Cargo's home folder need
+  the same paths and file times in both jobs.
+- `link` and `link-package` fail when Cargo compiles a library crate again.
+- `package` fails when a program in the target folder changed after `link` built it. The stable packages still run
+  `cargo xtask font-folder`, which needs Rust.
+
+`packaging/stage-rustc.rs` is the rustc wrapper that leaves crates out or refuses them.
+`packaging/build-stage-tests.py` and `packaging/windows/build-stage-tests.ps1` run the scripts'
+stages on a small workspace.
 
 ### macOS
 
@@ -77,11 +141,16 @@ The rules are in craftrules `standards/fonts.md`, the build option in
   `LSMinimumSystemVersion` 11.0, the version and the build commit). The icon is
   `assets/app-icon/vectorz.icns`. `cargo xtask bundle` fills in the same template for its
   development app.
-- **Document types:** `Info.plist.in` declares every format File › Open reads, so Finder opens
-  them with VectorZ (double-click, Open With, a drop on the Dock icon). VectorZ owns its own
-  formats and is an alternate for the others. A test keeps the list in step with the engine's
-  `OPEN_EXTS`. AppKit hands the files to the app as open-document events, which
+- **Document types:** `Info.plist.in` declares the extensions in the engine's `OPEN_EXTS` except those
+  in `UNASSOCIATED_EXTS` (`crates/engine/src/cmd/fileio/formats.rs`), so Finder opens those files with
+  VectorZ (double-click, Open With, a drop on the Dock icon). Finder does not offer VectorZ
+  for the others, such as `.psd`, `.cdr` and `.heic`, or for text, RTF and Word files; File › Open
+  still reads them. VectorZ owns its own formats and is an alternate for the others it declares.
+  A test keeps the list in step with the engine. AppKit hands the files to the app as open-document events, which
   `apps/vectorz/src/open_documents.rs` opens like files named on the command line.
+- **AppleScript:** `scripting.sh` puts the dictionary `VectorZ.sdef` in `Contents/Resources` and
+  checks it with `xmllint` against the system's DTD. `verify.sh` checks the app in the DMG the same
+  way. The Nightly bundle has no dictionary, because the AppZ does not accept the file.
 - **Signing** goes inside-out with the hardened runtime and a secure timestamp: the executable
   first, then the bundle, with no `--deep` on the final signature. The entitlements
   (`entitlements.plist`) are deliberately empty.
@@ -111,15 +180,26 @@ so neither the MSI nor the portable zip needs the Visual C++ redistributable. Th
 to the target triple, so host build scripts aren't affected.
 
 - Before packaging, the script checks each binary's PE machine type against `-Arch` (an x64 build
-  can never ship labelled arm64), that `vectorz.exe` is a GUI program (no console window) and
-  that `vectorz-cli.exe` is a console program.
+  can never ship labelled arm64), that `vectorz.exe` is a GUI program (no console window),
+  that `vectorz-cli.exe` is a console program, that both programs reserve 8 MiB of stack for
+  their first thread and that `vectorz_thumbnail_handler.dll` is a DLL. When the packaging process has the package's architecture, it also loads the DLL and
+  checks its four COM exports.
+- **Thumbnail handler:** both packages put `vectorz_thumbnail_handler.dll` (the Explorer
+  thumbnail handler for `.vectorz`, `.drawcraft` and `.vctemplate` files) next to
+  `vectorz-cli.exe`, which it runs from its own folder. The MSI writes the handler's
+  registration under `Software\Classes` in the installation's scope and removes it on uninstall;
+  in the portable folder, `regsvr32 vectorz_thumbnail_handler.dll` registers it for the
+  current user. The handler makes no thumbnails while `ExplorerAppIcon` (`REG_DWORD`) in
+  `HKEY_CURRENT_USER\Software\VectorZ` is 1. The app writes that value for Preferences › File
+  Handling › Show App Icon Instead of Artwork in File Explorer, and uninstalling leaves it.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorz.exe`. That
-  marker (or a `VectorZ.portable` file) switches on portable mode, as in PhotoZ: `ui.json`
+  marker (or a `VectorZ.portable` file) switches on portable mode, as in PhotoZ: `config.toml`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to
   `VectorZData\` next to the exe instead of `%APPDATA%\VectorZ`. The first time
   `VectorZData` is created, the settings already in `%APPDATA%\VectorZ` are copied into it
   (the originals stay), so someone updating a portable zip from before the marker keeps their
-  settings. If that folder isn't writable the app logs a warning and uses `%APPDATA%`. Deleting
+  settings. Without a `config.toml` in the settings folder, the app reads the settings once from the
+  `ui.json` that older versions wrote there. If that folder isn't writable the app logs a warning and uses `%APPDATA%`. Deleting
   `portable.txt` returns settings to the user profile (the `VectorZData` folder is left as it
   is). The MSI has no marker. `VECTORZ_CONFIG_DIR` still wins, `VECTORZ_NO_PREFS` never
   looks for the marker, and a portable copy skips the one-time read of the old DrawCraft settings.
@@ -128,11 +208,17 @@ to the target triple, so host build scripts aren't affected.
   inside the signed bundle), for an AppImage next to the `.AppImage` file (`$APPIMAGE`; the mounted
   executable's own folder is read-only). Flatpak isn't supported: `/app` is read-only and the
   sandbox has no folder "beside the app", so a Flatpak install always uses its own config folder.
-- `vectorz.wxs` (WiX) is a per-machine install into Program Files with a Start Menu shortcut
+- `vectorz.wxs` (WiX) is a dual-scope package (per-user by default into
+  `%LOCALAPPDATA%\Programs\ArtCraft\VectorZ`, per-machine into `Program Files\ArtCraft\VectorZ` (`Program Files (x86)` for the 32-bit build),
+  see `packaging/windows/INSTALLATION.md`) with a plain (not advertised) Start Menu shortcut
+  that shows the icon in `vectorz.exe`
   and an App Paths entry (Win+R `vectorz`). Same-version upgrades are allowed, so release
-  candidates replace each other.
-- Double-clicking the MSI opens a setup wizard (WixUI_InstallDir without the licence page):
-  Welcome, install folder (remembered for upgrades in `HKLM\Software\VectorZ\InstallDir`),
+  candidates replace each other. An update keeps the shortcuts, so a taskbar pin stays, and an update
+  that fails puts the old version back.
+- Double-clicking the MSI opens a setup wizard (WixUI_InstallDir without the licence page; the scope page appears only for a new full-UI install, not for
+  maintenance, uninstall or reduced and silent runs):
+  a scope page ("Only for me" or "Everyone on this computer"), Welcome, install folder (remembered for
+  upgrades in `HKLM` or `HKCU\Software\VectorZ\InstallDir` according to scope),
   Shortcuts (a ticked "Create a desktop shortcut" box), Ready, a progress page, and a Finish page
   that says where to find the app, with a ticked "Launch VectorZ" box. The pages name the full
   version (`vectorz.en-us.wxl`). `package.ps1` draws the wizard's banner and side bitmaps from
@@ -148,7 +234,9 @@ to the target triple, so host build scripts aren't affected.
   2. Azure Trusted Signing (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
      `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`).
 
-  With neither, it warns and leaves the files unsigned, so test builds still produce installers.
+  With both, it uses the `.pfx`. Without a `.pfx` and with none or only some of the Azure values, it warns and leaves the files unsigned, so
+  test builds still produce installers. With `CRAFT_ALLOW_UNSIGNED=1` the message is a notice.
+  A `signtool` failure stops the packaging, and so does a protected `.pfx` without its password.
   It is the one place to adapt when the signing setup changes; `WINDOWS_TIMESTAMP_URL` and
   `SIGNTOOL` override the timestamp server and the `signtool.exe` path.
 
@@ -158,6 +246,17 @@ to the target triple, so host build scripts aren't affected.
 `.deb` and an `.rpm` (with [nfpm](https://nfpm.goreleaser.com), from `nfpm.yaml`) and a plain
 `.tar.gz` tree (`bin/`, `share/`). The packages install both programs, the desktop entry, the
 AppStream metainfo, the MIME type for VectorZ documents, the icons and the licence files.
+
+**Document types.** The desktop entry's `MimeType` lists every format File › Open reads but PSD,
+PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF, JPEG XL, CDR, CMX, PICT, CGM,
+`.pcraft`, text, RTF and Word files, so file managers list VectorZ under Open With for them. DWG drawings and HP-GL plot
+files are listed too.
+`com.pintaz.vectorz.mime.xml` declares the types that shared-mime-info lacks: VectorZ
+documents and templates, `.ait` templates, Affinity files (`application/x-affinity`), `.dws` and
+`.dwt` DWG files (subtypes of `image/vnd.dwg`), and `.plt`, `.hgl` and `.hpg` HP-GL plot files
+(`application/x-hpgl-plot`, a subtype of `application/vnd.hp-hpgl`). An `.af` file gets the
+Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
+A test keeps both files in step with the engine's `OPEN_EXTS` and `UNASSOCIATED_EXTS`.
 
 The jobs run on `ubuntu-22.04`, the oldest GitHub-hosted image, so the binaries only need
 glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+ and RHEL 10. Moving the job to a newer
@@ -193,6 +292,19 @@ against riscv64 libraries from ports.ubuntu.com (so the floor there is glibc 2.3
 and AppImageLauncher then download only the changed blocks from the newest published,
 non-pre-release release. The job checks both are there.
 
+**AppImage entry point.** `packaging/linux/AppRun` is the AppImage's `AppRun` in stable and Nightly
+builds. A leading `--cli` starts the bundled `usr/bin/vectorz-cli` with the remaining
+arguments, and so does a symlink to the AppImage named `vectorz-cli` (the AppImage runtime
+passes that name in `ARGV0`). The AppImage runtime handles its own `--appimage-*` options before
+`AppRun`. Every other invocation that reaches `AppRun` starts `usr/bin/vectorz` with its
+arguments unchanged: the GUI, or in a Nightly the launcher `nightly-launch.sh`. A Nightly CLI uses the
+Nightly profile folder as `VECTORZ_CONFIG_DIR` unless the caller set one, as the deb/rpm's
+`vectorz-nightly-cli` does. When this CLI starts the GUI through the AppImage, `AppRun` clears
+the profile folder override it set for the CLI. `packaging/linux/apprun-tests.py` checks
+the dispatch with stand-in binaries, and `packaging/check-app-specific.sh` runs it in the
+packaging-lint workflow. After a native AppImage build, `package.sh` runs
+`AppRun --cli --version` and checks for the CLI's version line. Cross-compilation skips this check.
+
 **Flatpak.** The `flatpak` jobs (x86_64 on `ubuntu-24.04`, aarch64 on `ubuntu-24.04-arm`) take the
 Linux job's tarball and repackage it with `packaging/linux/flatpak-bundle.sh` and
 `packaging/linux/flatpak/com.pintaz.vectorz.bundle.yml` into a single-file bundle
@@ -204,8 +316,8 @@ keeps the runtime and sandbox permissions of the two manifests identical.
 
 ### FreeBSD
 
-GitHub has no FreeBSD runners, so the job builds in a FreeBSD 14.3 VM on `ubuntu-latest` (the same
-image as `.github/workflows/freebsd.yml`). `packaging/freebsd/package.sh` writes a
+The shared release workflow builds in a FreeBSD 15.1 VM on `ubuntu-latest`.
+Prebuilt archives target FreeBSD 15.1 or newer, not FreeBSD 14.x. `packaging/freebsd/package.sh` writes a
 `/usr/local`-style tree; users install it with
 `tar -xzf vectorz-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
 
@@ -225,10 +337,39 @@ the job fails and asks for a version bump (`cargo xtask version set`).
 
 ## Secrets
 
-The jobs that sign (macOS, Windows) and the draft-release job run in the `release` environment,
-which only the `release` branch can use and which holds the signing secrets. The other jobs get no
-secrets. Every secret is optional: a missing one produces unsigned artifacts and a
-warning, never a failed build.
+On the `release` branch, the Release workflow's macOS, Windows, Linux, Flatpak and draft-release jobs
+run in the `release` environment, which holds the signing secrets. The other jobs get no signing
+secrets. The Flatpak job imports the Linux key but does not sign the bundles.
+
+A run on `release` needs the macOS and Windows secrets:
+
+- **macOS:** the packaging jobs fail when `KEYCHAIN_PASSWORD` or any of the five `APPLE_*` secrets is
+  missing.
+- **Windows:** the jobs fail before they build unless `WINDOWS_CERTIFICATE` and
+  `WINDOWS_CERTIFICATE_PASSWORD` are both set, or all six `AZURE_*` secrets are.
+  `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
+  when switching to Azure.
+- **Linux:** without `LINUX_SIGNING_KEY` the packages and `SHA256SUMS.txt` are unsigned. The
+  draft-release job shows the warning; the packaging jobs do not.
+
+The packaging scripts accept less when you run them yourself:
+
+| Missing | Result |
+|---|---|
+| `MACOS_SIGN_IDENTITY` | `package.sh` warns and signs ad hoc. It skips notarization. |
+| `APPLE_CERTIFICATE` | `import-cert.sh` warns and exits successfully. With the certificate set, it prints `MACOS_SIGN_IDENTITY` and `MACOS_KEYCHAIN`; export both before you run `package.sh`. |
+| `APPLE_CERTIFICATE_PASSWORD` | `import-cert.sh` tries an empty password and fails when the certificate has another one |
+| `KEYCHAIN_PASSWORD` | `import-cert.sh` makes a random one |
+| `APPLE_ID`, `APPLE_PASSWORD` or `APPLE_TEAM_ID` | warning; signed with the certificate, not notarized |
+| `WINDOWS_CERTIFICATE` and any `AZURE_*` value | warning, or a notice with `CRAFT_ALLOW_UNSIGNED=1`; unsigned |
+| `WINDOWS_CERTIFICATE_PASSWORD` | `sign.ps1` passes no password, and signing fails when the certificate has one |
+
+The supervised nightly signer does not sign from `release`: it runs on `refs/heads/nightly-signer`,
+which only ever fast-forwards to reviewed main commits, and the `release` environment must admit
+`nightly-signer` alongside `release` before the first dispatch. Everything that can reach it is the
+trust closure: all of `.github/` and `packaging/`, including `packaging/env.sh`, which
+`packaging/macos/import-cert.sh` sources with the Apple keys. Stable releases still come only from
+`refs/heads/release`.
 
 | Secret | Used for |
 |---|---|
@@ -236,6 +377,7 @@ warning, never a failed build.
 | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | notarization (`APPLE_PASSWORD` is an app-specific password) |
 | `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | Windows signing with a `.pfx` |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE` | Windows signing with Azure Trusted Signing |
+| `LINUX_SIGNING_KEY` | An OpenPGP secret key without a passphrase. It signs the Linux packages and `SHA256SUMS.txt`. Only the signed `SHA256SUMS.txt` covers the Flatpak bundles. |
 
 ## Revision history
 
@@ -244,3 +386,42 @@ warning, never a failed build.
 | 2026-10-14 | minor | RPM glibc floor names libm's `GLIBC_2.35`: RHEL 9's glibc 2.34 provides libc's through backports |
 | 2026-10-12 | minor | RPM dependencies use 64-bit runtime capabilities and enforce glibc 2.35 (#1275); real distro install/start-up checks remain pending |
 | 2026-10-12 | minor | Portable mode (#1366): the Windows portable zip ships `portable.txt`; where the marker goes on macOS and Linux, and what Flatpak can't do |
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/danish0440/vectorz` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.
+
+## Language-data cutover checks
+
+[VectorZ #9387](https://github.com/danish0440/vectorz/issues/9387) tracks
+the remaining language-data cutover. The current text engine uses local English
+rules and local patterns for eleven Indic language tags: as, bn, gu, hi, kn,
+ml, mr, or, pa, ta and te. It already uses shared rules for bg, ru and tr,
+and shared embedded patterns for de, it, pl and pt when present. Keep the
+local paths until the corresponding shared rules and data preserve current
+language coverage and document layout. Do not enable another language as part
+of the cleanup unless that change is explicit.
+
+For a packed test run, set CRAFT_I18N_DIR to the pinned craft-i18n checkout,
+set CRAFT_I18N_REQUIRED=1, set VECTORZ_EXPECT_PROOF_PATTERNS=1, and run
+cargo test -p vectorz-text pattern_languages_break_at_their_own_patterns.
+The explicit expectation makes the test fail if any of the four expected
+patterns are missing. Also run the vectorz-text hyphenation tests in the
+normal no-data build (with those variables unset) to check the fallback.
+
+The packed workflow also checks the PDF round-trip for Swiss German (de-CH):
+canvas hyphen positions and the text recovered from the PDF must agree.
+The explicit packed-only test is ignored in ordinary no-data test runs.
+
+Before a release cutover, confirm native and web builds use the intended data,
+compare their compressed artifacts to builds without it, and record any
+intentional break-point changes as parity exceptions. Existing release jobs
+are not changed by this test.
