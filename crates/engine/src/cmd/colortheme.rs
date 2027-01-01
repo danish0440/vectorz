@@ -5,11 +5,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorz_color::Color;
-use vectorz_color::harmony::{Harmony, THEME_SIZE};
+use vectorz_color::harmony::{self, THEME_SIZE};
 use vectorz_color::recolor::ColorKey;
 use vectorz_tools::params::color_json;
 
-use super::*;
+use super::{CommandSpec, Result, Session, always, bad, cmd, color_value, has_doc, str_param};
 
 /// A saved colour theme ([`crate::Prefs::color_themes`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Theme",
             ["Window", "Color Themes"],
             None,
-            "{colors: [1–5 colours] | color + rule (a harmony rule id or label, see color.harmony: its 5-colour theme from that base colour, base first), rule?: the rule it was made with, name?: (default \"Theme N\"), replace?: a saved theme's name (overwrite that theme in place, e.g. after editing it; it may be renamed), color?: one colour (as colors: [colour])} save a colour theme to the local theme library (the preferences) → {name, count: themes saved}",
+            "{colors: [1–5 colours] (#rrggbbaa and #rgba are refused) | color + rule (a harmony rule id or label, see color.harmony: its 5-colour theme from that base colour, base first), rule?: the rule it was made with, name?: (default \"Theme N\"), replace?: a saved theme's name (overwrite that theme in place, e.g. after editing it; it may be renamed), color?: one colour (as colors: [colour])} save a colour theme to the local theme library (the preferences) → {name, count: themes saved}",
             always,
             save
         ),
@@ -97,8 +97,8 @@ fn next_name(s: &Session) -> String {
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "colorTheme.save";
-    let rule = match str_param(p, "rule") {
-        Some(r) => Some(Harmony::parse(r).ok_or_else(|| bad(C, format!("unknown rule `{r}` (see color.harmony)")))?),
+    let rule = match super::recorded_text(p, "rule", C)? {
+        Some(r) => Some(harmony::parse(r).ok_or_else(|| bad(C, format!("unknown rule `{r}` (see color.harmony)")))?),
         None => None,
     };
     let colors: Vec<Color> = match (p.get("colors"), p.get("color")) {
@@ -107,15 +107,15 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, Some(c)) => {
             let base = color_value(c).ok_or_else(|| bad(C, "invalid `color`"))?;
-            rule.ok_or_else(|| bad(C, "`color` needs a `rule` to make the theme from"))?.theme(base)
+            harmony::theme(rule.ok_or_else(|| bad(C, "`color` needs a `rule` to make the theme from"))?, base)
         }
         _ => return Err(bad(C, "give `colors`, or `color` and `rule`")),
     };
     if colors.is_empty() || colors.len() > THEME_SIZE {
         return Err(bad(C, format!("a theme has 1 to {THEME_SIZE} colours")));
     }
-    let replace = str_param(p, "replace").map(|r| find(s, r, C)).transpose()?;
-    let name = match str_param(p, "name").map(str::trim) {
+    let replace = super::recorded_text(p, "replace", C)?.map(|r| find(s, r, C)).transpose()?;
+    let name = match super::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "the name is empty")),
         Some(n) => n.to_string(),
         None => replace.map_or_else(|| next_name(s), |i| s.prefs.color_themes[i].name.clone()),
@@ -123,7 +123,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.color_themes.iter().enumerate().any(|(i, t)| Some(i) != replace && t.name.eq_ignore_ascii_case(&name)) {
         return Err(bad(C, format!("a theme is already called {name} (replace: \"{name}\" overwrites it)")));
     }
-    let theme = ColorTheme { name: name.clone(), colors, rule: rule.map(Harmony::id) };
+    let theme = ColorTheme { name: name.clone(), colors, rule: rule.map(|h| h.id().to_owned()) };
     match replace {
         Some(i) => s.prefs.color_themes[i] = theme,
         None => s.prefs.color_themes.push(theme),
