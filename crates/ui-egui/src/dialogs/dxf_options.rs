@@ -1,159 +1,131 @@
-//! DXF Options (Export As → DXF): version, scale (1 unit of the art = N drawing units) and
-//! lineweights, number of colours, the format of placed images, Preserve Appearance or Maximize
-//! Editability, and Export Selected Art Only, Alter Paths for Appearance and Outline Text.
+//! DXF Options (Export As → DXF): a preset (Custom, or CNC / CAM, which sets the options below for
+//! cutting software and shows Custom again once one is changed), version, scale (1 unit of the
+//! art = N drawing units) and lineweights, number of colours, the format of placed images and
+//! Include Placed Images, Preserve Appearance or Maximize Editability, and Export Selected Art
+//! Only, Alter Paths for Appearance, Outline Text, Include Fill Hatches, and Always Export Group as
+//! Block Reference and Binary DXF (neither set by a preset). DWG Options (Export As → DWG) is the same
+//! dialog for a DWG file of the same drawing, offering the versions from 2000 and without Binary DXF.
 //!
-//! Fields: `document.export` params (`format: dxf`, `path?`, the artboard choice) and the DXF
-//! options of `document.exportDxf`. OK remembers the options for next time and writes the file
-//! (asking where when there is no path); bad options keep the dialog open.
+//! Fields: `document.export` params (`format: dxf|dwg`, `path?`, the artboard choice) and the DXF
+//! options of `document.exportDxf`. OK remembers the options for next time (DXF and DWG share them)
+//! and writes the file (asking where when there is no path); bad options keep the dialog open.
 
+use craft::ui::contract::{Bind, Show as _};
+use craft::ui::display::{Shade, Text};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+use craft::ui::style::TypeRole;
 use serde_json::{Map, Value, json};
-use vectorz_cad::{ColorDepth, DxfVersion, Preserve, RasterFormat};
-use vectorz_doc::Unit;
+use vectorz_cad::{DxfVersion, Preserve};
 use vectorz_engine::cmd::fileio;
+use vectorz_ui_dialogs::drawing_options::{
+    DXF_BINARY as BINARY, dxf_defaults, dxf_kinds, dxf_rows as rows, needs_color_note, settle_dxf as settle,
+};
 
-use super::DialogSpec;
-use super::document_setup::{LABEL, check, choice};
-use crate::state::Dialog;
-use crate::{VectorzApp, io, widgets};
+use super::export_host::{self, After, Export, Open};
+use super::form;
+use crate::{VectorzApp, io};
 
 pub(super) const KIND: &str = "dxfOptions";
 
-pub(super) const SPEC: DialogSpec = DialogSpec {
-    heading: |_| tl!("DXF Options").into(),
-    body,
-    confirm,
-    ok: Some("Export"),
-    min_width: 420.0,
-    max_width: Some(460.0),
-    ..DialogSpec::FORM
-};
-
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 7] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly"];
+const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", io::EXPORT_SELECTION];
 
 /// The options a first DXF Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {
-    let mut m = Map::new();
-    for (k, v) in [
-        ("version", json!(DxfVersion::default().id())),
-        ("unit", json!(Unit::Millimeters.label())),
-        ("scale", json!(1)),
-        ("scaleLineweights", json!(false)),
-        ("colors", json!(ColorDepth::default().id())),
-        ("rasterFormat", json!(RasterFormat::default().id())),
-        ("preserve", json!(Preserve::default().id())),
-        ("alterPaths", json!(false)),
-        ("outlineText", json!(false)),
-        ("selectedOnly", json!(false)),
-    ] {
-        m.insert(k.into(), v);
-    }
+    let mut m = dxf_defaults(false);
+    m.insert("selectedOnly".into(), json!(false));
     m
 }
 
+/// Is `format` (an id or extension) DWG?
+fn is_dwg(format: Option<&str>) -> bool {
+    format.and_then(fileio::format).is_some_and(|f| f.id == "dwg")
+}
+
 /// Open DXF Options for an export whose params (path, artboard choice, any DXF option) are
-/// `params`, over the options used last.
+/// `params`, over the options used last. A `dxfPreset` in `params` sets its fields under the
+/// options `params` gives.
 pub fn open(app: &mut VectorzApp, params: &Value) {
+    open_with(app, params, false);
+}
+
+/// [`open`] for Export Selection when `selection` is set: the options then write the selected art alone.
+pub fn open_with(app: &mut VectorzApp, params: &Value, selection: bool) {
+    // Export Selection's flag in `params` says what the options write: it is no option. A flag
+    // that is not true or false stays, for the export to refuse.
+    let mut params = params.clone();
+    let asked = params.get(io::EXPORT_SELECTION).and_then(Value::as_bool);
+    if asked.is_some()
+        && let Some(o) = params.as_object_mut()
+    {
+        o.remove(io::EXPORT_SELECTION);
+    }
+    let selection = selection || asked == Some(true);
+    let params = &params;
+    let dwg = is_dwg(params.get("format").and_then(Value::as_str));
     let mut fields = defaults();
-    for given in [&app.ui.dxf_options, params] {
-        if let Some(o) = given.as_object() {
-            fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
+    if let Some(o) = app.ui.dxf_options.as_object() {
+        fields.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    fields.insert("format".into(), json!("dxf"));
-    app.ui.dialog = Some(Dialog::new(KIND, Value::Object(fields)));
-}
-
-fn body(app: &mut VectorzApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
-    let versions: Vec<(&str, &str)> = DxfVersion::ALL.iter().map(|v| (v.id(), v.label())).collect();
-    choice(ui, d, "version", tl!("Version:"), &versions);
-    ui.add_space(4.0);
-    scale_row(ui, d);
-    ui.horizontal(|ui| {
-        ui.add_space(LABEL + 8.0);
-        check(ui, d, "scaleLineweights", tl!("Scale Lineweights"));
-    });
-    ui.add_space(4.0);
-    let depths: Vec<(&str, &str)> = ColorDepth::ALL.iter().map(|c| (c.id(), c.label())).collect();
-    choice(ui, d, "colors", tl!("Number of Colors:"), &depths);
-    let version = DxfVersion::from_id(&d.str("version")).unwrap_or_default();
-    if ColorDepth::from_id(&d.str("colors")) == Some(ColorDepth::True) && version < DxfVersion::R2004 {
-        note(ui, tl!("True colour needs version 2004 or later: the nearest of 256 colours is written."));
+    // DWG Options start on the default version when the version used last is one a DWG isn't
+    // written as; a version `params` gives is kept, for OK to refuse.
+    // `version` may be a number: 2018 and "2018" alike.
+    let version = fields.get("version").and_then(|v| DxfVersion::from_id(&v.as_str().map_or_else(|| v.to_string(), str::to_string)));
+    if dwg && !version.is_some_and(vectorz_cad::dwg::writes) {
+        fields.insert("version".into(), json!(DxfVersion::default().id()));
     }
-    let rasters: Vec<(&str, &str)> = RasterFormat::ALL.iter().map(|r| (r.id(), r.label())).collect();
-    choice(ui, d, "rasterFormat", tl!("Raster File Format:"), &rasters);
-    ui.add_space(10.0);
-    widgets::subheader(ui, tl!("Export Option"));
-    let preserve = Preserve::from_id(&d.str("preserve")).unwrap_or_default();
-    ui.horizontal(|ui| {
-        for p in Preserve::ALL {
-            if widgets::radio(ui, p.label(), p == preserve, true) {
-                d.fields.insert("preserve".into(), json!(p.id()));
-            }
-            ui.add_space(12.0);
-        }
-    });
-    ui.add_space(4.0);
-    let selection = app.session.active().is_some_and(|st| !st.selection.is_empty());
-    if widgets::check(ui, tl!("Export Selected Art Only"), d.bool("selectedOnly") && selection, selection) {
-        d.fields.insert("selectedOnly".into(), json!(!d.bool("selectedOnly")));
+    if dwg {
+        // A DWG file has no ASCII or binary form to choose; `params` asking for one is noted by the export.
+        fields.remove(BINARY);
     }
-    check(ui, d, "alterPaths", tl!("Alter Paths for Appearance"));
-    // Preserve Appearance always outlines type.
-    let appearance = preserve == Preserve::Appearance;
-    if widgets::check(ui, tl!("Outline Text"), appearance || d.bool("outlineText"), !appearance) {
-        d.fields.insert("outlineText".into(), json!(!d.bool("outlineText")));
+    if let Some(o) = params.as_object() {
+        fileio::dxf::merge_format_settings(if dwg { "dwg" } else { "dxf" }, &mut fields, o);
     }
-    ui.add_space(8.0);
-    super::form::caption(
-        ui,
-        match preserve {
-            Preserve::Appearance => tl!("Type becomes outlines, and strokes a CAD line can't draw become filled shapes."),
-            Preserve::Editability => tl!("Type stays text, and every stroke is a line with its lineweight and dashes."),
-        },
-    );
-    false
-}
-
-/// Scale: 1 [unit] = [scale] Units (the `unit` and `scale` fields; DXF import reads them too).
-pub(super) fn scale_row(ui: &mut egui::Ui, d: &mut Dialog) {
-    let t = crate::theme::Tokens::get(ui.ctx());
-    let units: Vec<&str> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| u.label()).collect();
-    let unit = Unit::named(&d.str("unit")).unwrap_or(Unit::Millimeters);
-    widgets::label_row(ui, tl!("Scale:"), LABEL, |ui| {
-        ui.label(egui::RichText::new("1").color(t.text));
-        if let Some(u) = widgets::dropdown(ui, "dxf-unit", unit.label(), &units, 120.0).and_then(|i| units.get(i)) {
-            d.fields.insert("unit".into(), json!(u));
-        }
-        ui.label(egui::RichText::new("=").color(t.text));
-        let scale = d.f64("scale", 1.0);
-        if let Some(v) = widgets::plain_field(ui, "dxf-scale", scale, "", 3, 64.0) {
-            let (lo, hi) = (*vectorz_cad::SCALE_RANGE.start(), *vectorz_cad::SCALE_RANGE.end());
-            d.fields.insert("scale".into(), json!(v.clamp(lo, hi)));
-        }
-        ui.label(egui::RichText::new(tl!("Units")).color(t.text));
+    fields.insert("format".into(), json!(if dwg { "dwg" } else { "dxf" }));
+    let mut values = form::fields_of(&dxf_kinds(), &fields);
+    settle(&mut values);
+    let has_selection = app.session.active().is_some_and(|st| !st.selection.is_empty());
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    let dialog = HostedParamDialog::new(&ctx, KIND, values, move |fields| {
+        settle(fields);
+        let note = needs_color_note(fields);
+        let heading = if dwg { tl!("DWG Options") } else { tl!("DXF Options") };
+        ParamDialog::new(KIND, heading, rows(selection, has_selection, note, dwg)).values(Bind::bound(fields)).ok_label(tl!("Export").into()).below(
+            |ui, fields| {
+                Text::new(match fields.text("preserve").and_then(Preserve::from_id).unwrap_or_default() {
+                    Preserve::Appearance => tl!("Type becomes outlines, and strokes a CAD line can't draw become filled shapes."),
+                    Preserve::Editability => tl!("Type stays text, and every stroke is a line with its lineweight and dashes."),
+                })
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+            },
+        )
     });
-}
-
-/// A dim line under a field.
-fn note(ui: &mut egui::Ui, text: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(LABEL + 8.0);
-        super::form::caption(ui, text);
-    });
+    export_host::open(app, Export::Dxf, selection, dialog);
 }
 
 /// Check the options, remember them, and write the file(s).
-fn confirm(app: &mut VectorzApp, d: &Dialog) -> Result<Value, String> {
-    let params = super::form::params(d);
+pub(super) fn confirm(app: &mut VectorzApp, open: &Open, fields: &DialogFields) -> Result<After, String> {
+    // A preset or field set since the dialog last drew (the control channel sets fields without
+    // drawing) counts as drawn.
+    let mut fields = fields.clone();
+    settle(&mut fields);
+    let format = if is_dwg(fields.text("format")) { "dwg" } else { "dxf" };
+    let map = form::json_of(&rows(open.selection, true, false, false), &fields);
+    let params = Value::Object(map.clone());
     fileio::dxf::check(&params)?;
     // Nothing selected keeps the dialog open too.
     if let Some(st) = app.session.active() {
         fileio::export_source(st, &params).map_err(|e| e.to_string())?;
     }
-    app.ui.dxf_options =
-        Value::Object(d.fields.iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
-    app.ui.dialog = None;
-    let path = d.fields.get("path").and_then(Value::as_str).map(str::to_string);
-    io::export(app, Some("dxf"), path, &params)
+    let mut remembered: Map<String, Value> = map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect();
+    if format == "dwg" {
+        // DWG Options have no Binary DXF row: the choice made for DXF stays as it was.
+        remembered.remove(BINARY);
+        remembered.extend(app.ui.dxf_options.get(BINARY).map(|v| (BINARY.to_string(), v.clone())));
+    }
+    app.ui.dxf_options = Value::Object(remembered);
+    let path = fields.text("path").map(str::to_string);
+    io::export(app, Some(format), path, &super::export_as::exported(open.selection, params)).map(|_| None)
 }
