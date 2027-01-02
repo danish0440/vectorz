@@ -1,78 +1,37 @@
-//! Headless frames of Preferences ▸ Units: the General unit in the Transform panel, Properties,
-//! the Control bar, the Info panel, dialogs, the Preferences dialog itself and New Document; the
-//! Type unit in the Character panel; the change showing in the next frame.
+//! Preferences ▸ Units: the General unit in the Transform panel, the Control bar, dialogs and the
+//! Preferences dialog; the Type unit in the Character panel; the change showing in the next frame.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorz_doc::Unit;
 
-use super::tests_appearance::{app_with_rect, frame_events, run};
+use super::tests_appearance::{app_with_rect, run};
 use super::*;
+use crate::tests::panel_harness::Panel;
+use craft::ui::dialog::StackDialog;
+use craft::ui::patterns::form_dialogs::HostedParamDialog;
 
-/// Every text drawn in the second headless frame of `f` (windows size themselves in the first).
-fn texts(app: &mut VectorzApp, mut f: impl FnMut(&mut VectorzApp, &mut Ui)) -> Vec<String> {
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    frame_events(&ctx, app, vec![], &mut f);
-    frame_events(&ctx, app, vec![], f).into_iter().map(|(s, _)| s).collect()
-}
+include!("../tests/support/panels/tests_units.rs");
 
-/// Every text drawn by the open dialog in one headless frame.
-fn dialog_texts(app: &mut VectorzApp) -> Vec<String> {
-    texts(app, |app, ui| crate::dialogs::show(app, ui.ctx()))
-}
-
-fn shows(t: &[String], s: &str) -> bool {
-    t.iter().any(|x| x == s)
-}
-
-/// The 100 pt square of [`app_with_rect`] in millimetres.
-fn side_mm() -> String {
-    Unit::Millimeters.format(100.0)
-}
-
-fn general_mm(app: &mut VectorzApp) {
-    app.run("prefs.set", json!({"key": "unitsGeneral", "value": "Millimeters"})).unwrap();
+fn bar(app: &mut VectorzApp, ui: &mut Ui) {
+    transform::object_bar_fields(app, ui, transform::panel_groups());
 }
 
 #[test]
 fn panels_show_millimetres_after_the_preference_changes() {
-    let mut app = app_with_rect();
-    assert_eq!(side_mm(), "35.2778 mm");
-    assert!(shows(&texts(&mut app, transform::show), "100 pt"), "points first");
-    general_mm(&mut app);
+    let mut p = Panel::new(app_with_rect(), transform::show);
+    assert!(reads(p.value("Width"), Unit::Points, 100.0), "points first: {:?}", p.value("Width"));
+    general_mm(&mut p.app());
     // The next frame: no restart, nothing cached.
-    let t = texts(&mut app, transform::show);
-    assert!(shows(&t, &side_mm()) && !shows(&t, "100 pt"), "Transform panel: {t:?}");
-    assert!(shows(&texts(&mut app, properties::show), &side_mm()), "Properties panel");
-    assert!(shows(&texts(&mut app, crate::chrome::control_bar), &side_mm()), "Control bar");
-    assert!(shows(&texts(&mut app, info::show), &format!("W: {}", side_mm())), "Info panel");
-    // Document Setup back to points: everything follows the document.
-    run(&mut app, "document.setUnits", json!({"units": "Points"}));
-    assert!(shows(&texts(&mut app, transform::show), "100 pt"));
-}
-
-#[test]
-fn dialog_lengths_show_in_the_general_unit() {
+    p.frame();
+    assert!(reads(p.value("Width"), Unit::Millimeters, 100.0), "Transform panel: {:?}", p.value("Width"));
     let mut app = app_with_rect();
     general_mm(&mut app);
-    crate::menus::invoke(&mut app, "object.move", json!({}));
-    let t = dialog_texts(&mut app);
-    assert!(shows(&t, "0 mm"), "Move: {t:?}");
-    // A typed unit wins; the move is in points.
-    app.ui.dialog.as_mut().unwrap().fields.insert("dx".into(), json!("10 mm"));
-    assert!(shows(&dialog_texts(&mut app), "10 mm"));
-    crate::dialogs::confirm(&mut app).unwrap();
-    let st = app.session.active().unwrap();
-    let b = st.doc.bounds_of(&st.selection.objects, false).unwrap();
-    assert!((b.x0 - (10.0 + 10.0 * 72.0 / 25.4)).abs() < 1e-6, "{b:?}");
-    // A shape tool's size dialog and an effect's distances.
-    crate::dialogs::open_tool_dialog(&mut app, "rectangle", json!({"x": 0, "y": 0}));
-    assert!(shows(&dialog_texts(&mut app), &side_mm()), "Rectangle");
-    app.run("effect.dialog", json!({"effect": "stylize.dropShadow"})).unwrap();
-    let x = vectorz_effects::default_params("stylize.dropShadow").unwrap()["x"].as_f64().unwrap();
-    let t = dialog_texts(&mut app);
-    assert!(shows(&t, &Unit::Millimeters.format(x)), "Drop Shadow: {t:?}");
-    crate::dialogs::cancel(&mut app);
+    let mut b = Panel::new(app, bar);
+    assert!(reads(b.value("Width"), Unit::Millimeters, 100.0), "Control bar: {:?}", b.value("Width"));
+    // Document Setup back to points: everything follows the document.
+    run(&mut b.app(), "document.setUnits", json!({"units": "Points"}));
+    b.frame();
+    assert!(reads(b.value("Width"), Unit::Points, 100.0), "{:?}", b.value("Width"));
 }
 
 #[test]
@@ -81,65 +40,62 @@ fn type_sizes_follow_units_type() {
     let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].clone();
     run(&mut app, "select.set", json!({ "ids": [id] }));
     general_mm(&mut app);
-    assert!(shows(&texts(&mut app, character::show), "24 pt"), "General leaves type alone");
-    app.run("prefs.set", json!({"key": "unitsType", "value": "inches"})).unwrap();
-    let t = texts(&mut app, character::show);
-    assert!(shows(&t, &Unit::Inches.format(24.0)), "Character panel: {t:?}");
+    let mut p = Panel::new(app, character::show);
+    assert_eq!(character::type_unit(&p.app()), character::doc_unit(Unit::Points), "General leaves type alone");
+    assert!(reads(p.value("Font size"), Unit::Points, 24.0), "{:?}", p.value("Font size"));
+    p.app().run("prefs.set", json!({"key": "unitsType", "value": "inches"})).unwrap();
+    p.frame();
+    assert_eq!(character::type_unit(&p.app()), character::doc_unit(Unit::Inches));
+    assert!(reads(p.value("Font size"), Unit::Inches, 24.0), "{:?}", p.value("Font size"));
+}
+
+/// A hexagon with 30 mm sides stands 51.96 mm wide and 60 mm high; turned 90°, it shows 60 mm wide and 51.96 mm
+/// high in the Transform panel, Properties and the Control bar, and a height typed there sets the height it takes on
+/// the page while the width stays.
+#[test]
+fn a_quarter_turn_shows_and_takes_the_size_on_the_page() {
+    let side = 72.0 / 25.4 * 30.0;
+    let (narrow, tall) = (side * 3f64.sqrt(), 2.0 * side);
+    type Show = fn(&mut VectorzApp, &mut Ui);
+    let shows: [(&str, Show); 3] = [("Transform", transform::show), ("Properties", crate::panels::properties::show), ("Control bar", bar)];
+    for (name, show) in shows {
+        let mut app = crate::testing::windowed(VectorzApp::new(vectorz_engine::Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({"width": 300, "height": 300, "units": "Millimeters"}));
+        general_mm(&mut app);
+        run(&mut app, "shape.polygon", json!({"cx": 150, "cy": 150, "radius": side, "sides": 6}));
+        let mut p = Panel::new(app, show);
+        // The Control bar spans the window.
+        p.room(egui::vec2(1600.0, 400.0));
+        let size = |p: &Panel| (p.value("Width"), p.value("Height"));
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, narrow) && reads(h.clone(), Unit::Millimeters, tall), "{name}: {w:?} x {h:?}");
+        p.app().run("object.rotate", json!({"angle": 90})).unwrap();
+        p.frame();
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, tall) && reads(h.clone(), Unit::Millimeters, narrow), "{name}: {w:?} x {h:?}");
+        p.type_into("Height", "40");
+        let b = p.app().session.selection_page_bounds().unwrap();
+        let mm = |v: f64| Unit::Millimeters.from_pt(v);
+        assert!((mm(b.height()) - 40.0).abs() < 1e-6 && (mm(b.width()) - 60.0).abs() < 1e-6, "{name}: {b:?}");
+        assert!(reads(p.value("Height"), Unit::Millimeters, b.height()), "{name}: {:?}", p.value("Height"));
+    }
 }
 
 #[test]
-fn the_preferences_dialog_shows_the_documents_units() {
-    let mut app = app_with_rect();
-    run(&mut app, "document.setUnits", json!({"units": "Millimeters"}));
-    crate::prefs_dialog::open(&mut app, Some("General"));
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["unitsGeneral"], json!("millimeters"));
-    let inc = app.session.prefs.keyboard_increment;
-    let frame = |app: &mut VectorzApp| texts(app, |app, ui| crate::prefs_dialog::show(app, ui.ctx()));
-    assert!(shows(&frame(&mut app), &Unit::Millimeters.format(inc)), "Keyboard Increment in mm");
-    // Choosing another General unit in the dialog shows at once, and OK applies it.
-    app.ui.dialog.as_mut().unwrap().fields.insert("unitsGeneral".into(), json!("inches"));
-    assert!(shows(&frame(&mut app), &Unit::Inches.format(inc)));
-    crate::prefs_dialog::confirm(&mut app).unwrap();
-    assert_eq!(app.session.active().unwrap().doc.units, Unit::Inches);
-    assert_eq!(app.session.prefs.units_general, "inches");
-}
-
-#[test]
-fn new_documents_start_in_the_general_preference() {
-    let mut app = VectorzApp::new(vectorz_engine::Session::new(), Default::default());
-    general_mm(&mut app);
-    app.run("file.newDialog", json!({})).unwrap();
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["units"], json!("Millimeters"));
-    let t = dialog_texts(&mut app);
-    assert!(shows(&t, &Unit::Millimeters.format(612.0)), "Letter in mm: {t:?}");
-    crate::dialogs::confirm(&mut app).unwrap();
-    let d = &app.session.active().unwrap().doc;
-    assert_eq!((d.units, d.artboards[0].rect.width()), (Unit::Millimeters, 612.0));
-}
-
-#[test]
-fn ruler_labels_have_the_steps_decimals() {
-    use crate::canvas::ruler_label;
-    assert_eq!(ruler_label(100.0000001, 100.0), "100");
-    assert_eq!(ruler_label(0.30000000004, 0.1), "0.3");
-    assert_eq!(ruler_label(1.25, 0.05), "1.25");
-    assert_eq!(ruler_label(-0.0000001, 0.5), "0");
-    assert_eq!(ruler_label(-2.5, 0.5), "-2.5");
-}
-
-#[test]
-fn new_document_cards_follow_the_chosen_units() {
-    let mut app = VectorzApp::new(vectorz_engine::Session::new(), Default::default());
-    general_mm(&mut app);
-    app.run("file.newDialog", json!({})).unwrap();
-    let d = app.ui.dialog.as_mut().unwrap();
-    d.fields.insert("category".into(), json!("Art & Illustration"));
-    d.fields.insert("preset".into(), json!("Postcard"));
-    let t = dialog_texts(&mut app);
-    assert!(shows(&t, "101.6 × 152.4 mm"), "Postcard in mm: {t:?}");
-    // Choosing Pixels: the cards show pixels and Postcard stays chosen.
-    app.ui.dialog.as_mut().unwrap().fields.insert("units".into(), json!("Pixels"));
-    let t = dialog_texts(&mut app);
-    assert!(shows(&t, "288 × 432 px") && !shows(&t, "101.6 × 152.4 mm"), "Postcard in px: {t:?}");
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["preset"], json!("Postcard"));
+fn bar_font_size_respects_bare_points_in_picas() {
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].clone();
+        run(&mut app, "select.set", json!({"ids": [id]}));
+        run(&mut app, "prefs.set", json!({"values": {"unitsType": "picas", "numbersWithoutUnitsArePoints": points}}));
+        let mut panel = Panel::new(app, character::task_bar);
+        let id = vectorz_doc::NodeId(id.as_u64().unwrap());
+        for (input, expected) in [("12", if points { 12.0 } else { 144.0 }), ("2p0", 24.0), ("invalid", 24.0)] {
+            panel.type_into("Font Size", input);
+            let app = panel.app();
+            let node = app.session.active().unwrap().doc.node(id).unwrap();
+            let vectorz_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+            assert!((text.first_style().size - expected).abs() < 0.0001, "points={points}, input={input}");
+        }
+    }
 }

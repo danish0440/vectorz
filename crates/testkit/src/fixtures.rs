@@ -3,10 +3,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorz_color::{Color, Paint};
-use vectorz_doc::{Appearance, Document, Node, NodeId, NodeKind};
+use vectorz_doc::{Node, NodeId, NodeKind};
 use vectorz_engine::Session;
-use vectorz_geom::{PathData, Rect, shapes};
+pub use vectorz_testkit_core::fixtures::*;
 
 /// Execute a command and panic with context on error.
 #[track_caller]
@@ -50,6 +49,38 @@ pub fn star(s: &mut Session, cx: f64, cy: f64, r1: f64, r2: f64) -> NodeId {
 }
 pub fn select(s: &mut Session, ids: &[NodeId]) {
     exec(s, "select.set", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
+}
+
+/// Place `png` as `cut.png` with `params` (`file.place`'s, besides `name` and `dataBase64`), then
+/// cut the placed image's pixel data short right after its first `IDAT` chunk's type, as a
+/// document saved with a damaged image holds it: the header still reads, but the renderer can't
+/// decode the image and draws nothing. Place refuses such a file, so tests cut a placed one. The
+/// image is stored under the key of its new bytes. → `file.place`'s reply.
+pub fn place_cut_png(s: &mut Session, png: &[u8], params: Value) -> Value {
+    let mut p = json!({"name": "cut.png", "dataBase64": vectorz_format::base64_encode(png)});
+    if let (Some(o), Value::Object(extra)) = (p.as_object_mut(), params) {
+        o.extend(extra);
+    }
+    let r = exec(s, "file.place", p);
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let old = im.key.clone();
+    let mut bytes = doc.images[&old].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorz_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(Node { kind: NodeKind::Image(im), .. }) = doc.node_mut(id) {
+        im.key = key;
+    }
+    let mut shown = false;
+    doc.visit_images(|_, im| shown |= im.key == old);
+    if !shown {
+        doc.images.remove(&old);
+    }
+    r
 }
 
 /// The three standard fixture states for sweeping commands.
@@ -166,90 +197,4 @@ pub fn rich_session() -> Session {
     let _ = (a, b, c, l);
     exec(&mut s, "select.none", json!({}));
     s
-}
-
-/// Build documents directly (without the engine), e.g. for render tests.
-pub struct DocBuilder {
-    pub doc: Document,
-    pub layer: NodeId,
-}
-
-impl DocBuilder {
-    pub fn new(w: f64, h: f64) -> Self {
-        let doc = Document::new(w, h);
-        let layer = doc.layers[0].id;
-        Self { doc, layer }
-    }
-    pub fn alloc(&mut self) -> NodeId {
-        self.doc.alloc_id()
-    }
-    /// A path node (not inserted).
-    pub fn path_node(&mut self, path: PathData, appearance: Appearance) -> Node {
-        let id = self.alloc();
-        Node::path(id, path, appearance)
-    }
-    /// A filled, unstroked rectangle node (not inserted).
-    pub fn rect_node(&mut self, r: Rect, fill: Color) -> Node {
-        self.path_node(shapes::rectangle(r), Appearance::basic(Paint::solid(fill), Paint::None, 0.0))
-    }
-    /// Append `node` at the top of the current layer.
-    pub fn add(&mut self, node: Node) -> NodeId {
-        let l = self.layer;
-        self.doc.insert(Some(l), usize::MAX, node).expect("insert")
-    }
-    /// Add a filled rectangle; `f` may tweak the node first.
-    pub fn rect(&mut self, r: Rect, fill: Color, f: impl FnOnce(&mut Node)) -> NodeId {
-        let mut n = self.rect_node(r, fill);
-        f(&mut n);
-        self.add(n)
-    }
-    /// Add any path with an appearance; `f` may tweak the node first.
-    pub fn path(&mut self, path: PathData, appearance: Appearance, f: impl FnOnce(&mut Node)) -> NodeId {
-        let mut n = self.path_node(path, appearance);
-        f(&mut n);
-        self.add(n)
-    }
-    /// Add a group of `children` (bottom first). With `clip`, the first child is the clipping path.
-    pub fn group(&mut self, mut children: Vec<Node>, clip: bool) -> NodeId {
-        if clip && let Some(NodeKind::Path { clipping, .. }) = children.first_mut().map(|n| &mut n.kind) {
-            *clipping = true;
-        }
-        let id = self.alloc();
-        let mut g = Node::group(id, children.into_iter().map(Arc::new).collect());
-        if let NodeKind::Group { clip: c, .. } = &mut g.kind {
-            *c = clip;
-        }
-        self.add(g)
-    }
-    /// Add a new layer and make it current.
-    pub fn layer(&mut self, name: &str) -> NodeId {
-        self.layer = self.doc.add_layer(Some(name));
-        self.layer
-    }
-    pub fn build(self) -> Document {
-        self.doc
-    }
-}
-
-/// All non-layer nodes of a document in paint order.
-pub fn art_nodes(doc: &Document) -> Vec<&Node> {
-    let mut v = Vec::new();
-    doc.walk(|n| {
-        if !n.is_layer() {
-            v.push(n)
-        }
-    });
-    v
-}
-
-/// Ids of the top-level art (direct children of layers), bottom first.
-pub fn top_level_ids(doc: &Document) -> Vec<NodeId> {
-    doc.layers.iter().flat_map(|l| l.children().into_iter().flatten().map(|n| n.id)).collect()
-}
-
-/// Every node id (layers included), paint order.
-pub fn all_ids(doc: &Document) -> Vec<NodeId> {
-    let mut v = Vec::new();
-    doc.walk(|n| v.push(n.id));
-    v
 }

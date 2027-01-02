@@ -3,14 +3,15 @@
 //! (`print.tiling`), and where the tool put them ([`vectorz_pdf::TileOrigin`], saved with
 //! the print settings).
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorz_doc::Document;
-use vectorz_geom::{Point, Rect};
+use vectorz_doc::placed_document::PlacedFiles;
 use vectorz_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;
 use super::print::{settings, to_json};
-use super::*;
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, index, recorded_switch_or, switch_or};
 
 const SET: &str = "print.tiling.set";
 
@@ -48,27 +49,44 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
-    st.print_tiling = p.get("on").and_then(Value::as_bool).unwrap_or(!st.print_tiling);
+    st.print_tiling = switch_or(p, "on", !st.print_tiling, "view.printTiling")?;
     Ok(json!({ "on": st.print_tiling }))
 }
 
-/// The pages of `doc`'s print settings in document space (what View → Show Print Tiling draws);
-/// an error when they can't print.
-pub fn pages(doc: &Document) -> Result<Vec<TilingPage>> {
-    pages_with(doc, &json!({}))
+/// The pages of the print settings of `doc`, a document of `s`, in document space (what View → Show
+/// Print Tiling draws); an error when they can't print.
+pub fn pages(s: &Session, doc: &Document) -> Result<Vec<TilingPage>> {
+    pages_with(s, doc, &json!({}))
 }
 
-fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
+/// The full placed-file reads held for the layers of `doc`, a document of `s`, that print, without
+/// loading files or the PPD.
+pub fn held_reads(s: &Session, doc: &Document) -> Vec<u64> {
+    if doc.images.is_empty() {
+        return Vec::new();
+    }
+    let Ok(set) = settings("print.tiling", s, doc, &json!({})) else {
+        return Vec::new();
+    };
+    let mut selected = doc.without_edit_modes().into_owned();
+    vectorz_pdf::keep_layers(&mut selected.layers, set.print_layers);
+    vectorz_brush::scope_placed_brushes(&mut selected);
+    selected.placed_swatches(PlacedFiles::Read).read
+}
+
+fn pages_with(s: &Session, doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
     const C: &str = "print.tiling";
-    let set = settings(C, doc, p)?;
-    let pv = vectorz_pdf::preview(doc, &set).map_err(|e| pdf_error(C, e))?;
+    let (set, _) = super::print::laid_out(C, settings(C, s, doc, p)?)?;
+    let doc = &*doc.without_edit_modes();
+    let filled = doc.with_artboard_fills(0..doc.artboards.len());
+    let pv = vectorz_pdf::preview(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(C, e))?;
     Ok(vectorz_pdf::tiling(&pv, &set))
 }
 
 fn tiling(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
-    let origin = settings("print.tiling", doc, p)?.tile_origin;
-    Ok(json!({ "tileOrigin": origin, "pages": pages_with(doc, p)? }))
+    let origin = settings("print.tiling", s, doc, p)?.tile_origin;
+    Ok(json!({ "tileOrigin": origin, "pages": pages_with(s, doc, p)? }))
 }
 
 /// `[x, y]` at `key` of `p`.
@@ -86,17 +104,19 @@ fn region_holding(regions: &[(Option<usize>, Rect)], at: Point) -> Option<&(Opti
 
 fn set_origin(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
-    let current = settings(SET, doc, &json!({}))?;
+    let current = settings(SET, s, doc, &json!({}))?;
     let mut set = current.clone();
-    set.tile_origin = if bool_or(p, "reset", false) {
+    set.tile_origin = if recorded_switch_or(p, "reset", false, SET)? {
         TileOrigin::default()
     } else {
         let at = point(p, "origin").filter(|q| q.x.is_finite() && q.y.is_finite());
         let at = at.ok_or_else(|| bad(SET, "give origin: [x, y], or reset: true"))?;
-        let regions = vectorz_pdf::print_regions(doc, &set).map_err(|e| pdf_error(SET, e))?;
+        let doc = &*doc.without_edit_modes();
+        let filled = doc.with_artboard_fills(0..doc.artboards.len());
+        let regions = vectorz_pdf::print_regions(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(SET, e))?;
         let picked = match p.get("artboard").filter(|v| !v.is_null()) {
             Some(v) => {
-                let i = v.as_u64().ok_or_else(|| bad(SET, "artboard must be a 0-based index"))? as usize;
+                let i = v.as_u64().map(index).ok_or_else(|| bad(SET, "artboard must be a 0-based index"))?;
                 regions.iter().find(|(a, _)| a.is_none() || *a == Some(i)).ok_or_else(|| bad(SET, format!("artboard {i} doesn't print")))?
             }
             None => region_holding(&regions, at).or(regions.first()).ok_or_else(|| bad(SET, "nothing prints"))?,
